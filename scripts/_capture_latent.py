@@ -10,6 +10,19 @@ Wall-clock ETAs (M1 Max, quantize=4):
 - flux2-klein-base-4b: ~7-10 min
 - krea-2-turbo: ~25-45 min cold cache / ~5-10 min warm (first run downloads ~36 GB of
   Krea-2-Turbo weights; observed ~25 MB/s puts the download alone at ~25 min)
+- flux3-image-klein / flux3-image-klein-base (bf16 by default, `--quantize 8` as the fallback):
+  one capture measured, of the distilled flux3-image-klein at 512x512, 16 steps, bf16, warm
+  cache, MLX 0.32.2: the 16 denoise steps took about 24 s, and the watchdog read a peak of
+  about 19.4 GiB of MLX memory (active + cache) on a 32 GB M1 Max (read from that run's
+  output). flux3-image-klein-base has not been run. A cold cache downloads ~21 GB per
+  checkpoint (transformer ~11.1 GB, text encoder ~8.9 GB, VAE ~0.3 GB; at the ~25 MB/s seen
+  above, ~15 min), and the mflux defaults run 16 steps (distilled, no guidance) or 50 steps
+  with guidance 3.5 (Base, two transformer passes per step). The 3600 s wall budget below
+  covers download plus run.
+
+Every capture writes its recipe (variant, prompt, seed, steps, guidance, weight precision) into
+the safetensors metadata; FLUX.2 Klein and FLUX 3 captures also write `family`, which the A/B
+script reads to pick the full-VAE reference.
 
 A watchdog thread aborts the run (writing `<out-dir>/<variant>.abort.json` and exiting
 nonzero) if active memory nears the device ceiling or the wall budget is exceeded —
@@ -20,6 +33,9 @@ Usage:
     uv run python scripts/_capture_latent.py --variant flux1-dev
     uv run python scripts/_capture_latent.py --variant flux2-klein-base-4b
     uv run python scripts/_capture_latent.py --variant krea-2-turbo
+    uv run python scripts/_capture_latent.py --variant flux3-image-klein --out-dir _artifacts/flux3
+    uv run python scripts/_capture_latent.py --variant flux3-image-klein-base --quantize 8 \
+        --out-dir _artifacts/flux3
 """
 
 import argparse
@@ -33,7 +49,34 @@ from pathlib import Path
 
 import mlx.core as mx
 
-_SUPPORTED_VARIANTS = ["flux1-dev", "flux2-klein-base-4b", "z-image-turbo", "krea-2-turbo"]
+_SUPPORTED_VARIANTS = [
+    "flux1-dev",
+    "flux2-klein-base-4b",
+    "z-image-turbo",
+    "krea-2-turbo",
+    "flux3-image-klein",
+    "flux3-image-klein-base",
+]
+# The latent family a variant's file declares in its safetensors metadata. The A/B script's
+# full-VAE reference reads it to pick the model it decodes with; a file without one is read as
+# FLUX.2 Klein (the committed showcase fixture predates the field).
+_FAMILY = {
+    "flux2-klein-base-4b": "flux2-klein",
+    "flux3-image-klein": "flux3-image-klein",
+    "flux3-image-klein-base": "flux3-image-klein-base",
+}
+# Weight precision per variant: the older captures all ran at 4 bits. FLUX 3 runs in bf16 (its
+# checkpoints ship bf16; 8 bits is the fallback when bf16 does not fit) and is the only family
+# whose recipe is chosen per run, so it defaults to None (no quantization).
+_DEFAULT_QUANTIZE: dict[str, int | None] = {
+    "flux1-dev": 4,
+    "flux2-klein-base-4b": 4,
+    "z-image-turbo": 4,
+    "krea-2-turbo": 4,
+    "flux3-image-klein": None,
+    "flux3-image-klein-base": None,
+}
+_QUANTIZE_CHOICES = {"bf16": None, "8": 8, "4": 4}
 _DEFAULT_OUT_DIR = Path(__file__).parent.parent / "tests" / "fixtures" / "showcase_latents"
 
 # Wall budget is a backstop, not an ETA estimate: a cold-cache krea-2-turbo run downloads
@@ -50,6 +93,14 @@ _MEMORY_HEADROOM_BYTES = 4 * 1024**3
 # tracks run_showcase._LIVE_CACHE_LIMIT_BYTES (captures run the same generation recipes).
 _CAPTURE_CACHE_LIMIT_BYTES = 4 * 1024**3
 _WATCHDOG_INTERVAL_S = 0.05
+# A bf16 FLUX 3 capture is planned at 20-21 GiB (wired 20 GiB, memory limit 22 GiB); the
+# generic memory_size - 4 GiB ceiling (28 GiB on a 32 GiB Mac) sits in the paging zone, so
+# FLUX 3 aborts at 24 GiB active+cache instead. It caps the generic ceiling, never raises it.
+_FLUX3_CAPTURE_CEILING_BYTES = 24 * 1024**3
+_VARIANT_CEILING_BYTES: dict[str, int] = {
+    "flux3-image-klein": _FLUX3_CAPTURE_CEILING_BYTES,
+    "flux3-image-klein-base": _FLUX3_CAPTURE_CEILING_BYTES,
+}
 
 
 def _build_argparser() -> argparse.ArgumentParser:
@@ -84,23 +135,49 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--guidance",
         type=float,
         default=None,
-        help="Override CFG guidance. Defaults: flux1-dev=3.5, flux2-klein-base-4b=1.0.",
+        help=(
+            "Override CFG guidance. Defaults: flux1-dev=3.5, flux2-klein-base-4b=1.0. "
+            "Refused for flux3-image-klein and z-image-turbo, which run without guidance."
+        ),
+    )
+    parser.add_argument(
+        "--quantize",
+        choices=sorted(_QUANTIZE_CHOICES),
+        default=None,
+        help="Weight precision. Defaults: 4 bits, except FLUX 3 Image Klein (bf16).",
     )
     return parser
 
 
-_DEFAULT_STEPS = {"flux1-dev": 14, "flux2-klein-base-4b": 4, "z-image-turbo": 4, "krea-2-turbo": 8}
-_DEFAULT_GUIDANCE = {
+_DEFAULT_STEPS = {
+    "flux1-dev": 14,
+    "flux2-klein-base-4b": 4,
+    "z-image-turbo": 4,
+    "krea-2-turbo": 8,
+    # mflux 0.24.0 flux3_klein_core.py:149-155 (`_resolve_sampling`): 16 steps for the distilled
+    # checkpoint, 50 for Base.
+    "flux3-image-klein": 16,
+    "flux3-image-klein-base": 50,
+}
+_DEFAULT_GUIDANCE: dict[str, float | None] = {
     "flux1-dev": 3.5,
     "flux2-klein-base-4b": 1.0,
     # Z-Image-Turbo is distilled (supports_guidance=False); mflux force-overrides guidance to
-    # 0.0 internally (z_image.py:60-62), so 0.0 is the effective value regardless of what is
-    # passed.  Naming any other value would make the recipe lie about the run mflux performed.
+    # 0.0 internally (mflux 0.24.0 z_image.py:70-72), so 0.0 is the effective value regardless
+    # of what is passed. Naming any other value would make the recipe lie about the run mflux
+    # performed, so an override is refused (_NO_GUIDANCE_VARIANTS).
     "z-image-turbo": 0.0,
     # Krea-2-Turbo's own CLI (mflux/models/krea2/cli/krea2_generate.py) defaults to
     # DEFAULT_STEPS=8 / DEFAULT_GUIDANCE=1.0 (er_sde scheduler) — mirrored here verbatim.
     "krea-2-turbo": 1.0,
+    # mflux 0.24.0 flux3_klein_core.py:153-155: the distilled checkpoint has no guidance
+    # (supports_guidance=False, mflux passes None whatever it is given); Base defaults to
+    # GUIDANCE_SCALE = 3.5 (cli/defaults/defaults.py:15).
+    "flux3-image-klein": None,
+    "flux3-image-klein-base": 3.5,
 }
+# Checkpoints that ignore any guidance value; an override for them is refused.
+_NO_GUIDANCE_VARIANTS = frozenset({"flux3-image-klein", "z-image-turbo"})
 
 
 def _abort_artifact_path(variant: str, out_dir: Path) -> Path:
@@ -195,6 +272,9 @@ def _install_capture_watchdog(
     if memory_size <= _MEMORY_HEADROOM_BYTES:
         raise RuntimeError(f"could not establish a safe memory ceiling from {memory_size} bytes")
     ceiling_bytes = memory_size - _MEMORY_HEADROOM_BYTES
+    variant_ceiling = _VARIANT_CEILING_BYTES.get(variant)
+    if variant_ceiling is not None:
+        ceiling_bytes = min(ceiling_bytes, variant_ceiling)
     mx.set_cache_limit(cache_limit_bytes)
     policy: dict[str, object] = {
         "ceiling_bytes": ceiling_bytes,
@@ -435,6 +515,54 @@ def _capture_krea2_latent(
     return capture.latents
 
 
+def _capture_flux3_latent(
+    flux: object,
+    *,
+    prompt: str,
+    seed: int,
+    height: int,
+    width: int,
+    num_steps: int,
+    guidance: float | None,
+) -> mx.array:
+    """FLUX 3 Image Klein equivalent of _capture_flux1_latent.
+
+    mflux's FLUX 3 in-loop latent is the packed, BN-normalized `(1, (H/16)*(W/16), 128)` token
+    tensor (flux3_latent_creator.py:22-26), the same layout as FLUX.2 Klein's; `guidance` is
+    None for the distilled checkpoint, which has none.
+    """
+    capture = _LatentCaptureCallback()
+    flux.callbacks.register(capture)  # type: ignore[attr-defined]
+    flux.generate_image(  # type: ignore[attr-defined]
+        seed=seed,
+        prompt=prompt,
+        num_inference_steps=num_steps,
+        height=height,
+        width=width,
+        guidance=guidance,
+    )
+    if capture.latents is None:
+        raise RuntimeError("AfterLoopCallback did not fire — mflux contract changed?")
+    return capture.latents
+
+
+def _resolve_recipe(
+    variant: str, num_steps: int | None, guidance: float | None, quantize: str | None
+) -> tuple[int, float | None, int | None]:
+    """Steps, guidance and weight bits a capture runs with: the override, else the default.
+
+    Raises ValueError for a guidance override on a checkpoint without guidance (distilled
+    FLUX 3: mflux passes None whatever it is given, flux3_klein_core.py:149-155; Z-Image-Turbo:
+    mflux forces 0.0, z_image.py:70-72), so the recipe never names a value the run did not use.
+    """
+    if guidance is not None and variant in _NO_GUIDANCE_VARIANTS:
+        raise ValueError(f"{variant} runs without guidance; drop --guidance")
+    steps = num_steps if num_steps is not None else _DEFAULT_STEPS[variant]
+    cfg = guidance if guidance is not None else _DEFAULT_GUIDANCE[variant]
+    bits = _QUANTIZE_CHOICES[quantize] if quantize is not None else _DEFAULT_QUANTIZE[variant]
+    return steps, cfg, bits
+
+
 def _capture(
     variant: str,
     prompt: str,
@@ -443,10 +571,49 @@ def _capture(
     width: int,
     num_steps: int | None,
     guidance: float | None,
+    quantize: str | None = None,
 ) -> dict[str, mx.array]:
     """Run generation and return arrays to be saved (latent + optional BN stats)."""
-    steps = num_steps if num_steps is not None else _DEFAULT_STEPS[variant]
-    cfg = guidance if guidance is not None else _DEFAULT_GUIDANCE[variant]
+    steps, cfg, bits = _resolve_recipe(variant, num_steps, guidance, quantize)
+
+    if variant in ("flux3-image-klein", "flux3-image-klein-base"):
+        from mflux.models.common.config.model_config import ModelConfig
+        from mflux.models.flux3.variants.txt2img.flux3_klein import Flux3Klein
+
+        model_config = (
+            ModelConfig.flux3_image_klein_base()
+            if variant == "flux3-image-klein-base"
+            else ModelConfig.flux3_image_klein()
+        )
+        flux = Flux3Klein(quantize=bits, model_config=model_config)
+        latent = _capture_flux3_latent(
+            flux,
+            prompt=prompt,
+            seed=seed,
+            height=height,
+            width=width,
+            num_steps=steps,
+            guidance=cfg,
+        )
+        expected = (1, (height // 16) * (width // 16), 128)
+        if tuple(latent.shape) != expected:
+            raise RuntimeError(
+                f"FLUX 3 latent has shape {tuple(latent.shape)}, expected {expected}"
+            )
+        latent = latent.astype(mx.float32)
+        bn_mean = mx.array(flux.vae.bn.running_mean)
+        bn_var = mx.array(flux.vae.bn.running_var)
+        mx.eval(latent, bn_mean, bn_var)
+        return {
+            "latent": latent,
+            "bn_mean": bn_mean,
+            "bn_var": bn_var,
+            "height": mx.array([height], dtype=mx.int32),
+            "width": mx.array([width], dtype=mx.int32),
+        }
+
+    if cfg is None:  # pragma: no cover - only FLUX 3 distilled has no guidance
+        raise ValueError(f"{variant} needs a guidance value")
 
     if variant == "flux1-dev":
         from mflux.models.flux.variants.txt2img.flux import Flux1
@@ -542,6 +709,16 @@ def _capture(
 def main(argv: list[str] | None = None) -> int:
     parser = _build_argparser()
     args = parser.parse_args(argv)
+    if args.quantize is not None and _DEFAULT_QUANTIZE[args.variant] is not None:
+        parser.error(
+            f"--quantize applies to FLUX 3 Image Klein only; {args.variant} runs at 4 bits"
+        )
+    try:
+        steps, cfg, bits = _resolve_recipe(
+            args.variant, args.num_steps, args.guidance, args.quantize
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     # Drop any stale abort artifact from a prior aborted run before installing the watchdog,
@@ -559,6 +736,7 @@ def main(argv: list[str] | None = None) -> int:
             width=args.width,
             num_steps=args.num_steps,
             guidance=args.guidance,
+            quantize=args.quantize,
         )
     finally:
         watchdog.stop()
@@ -568,7 +746,18 @@ def main(argv: list[str] | None = None) -> int:
     safe_name = args.variant.replace("-", "_")
     target = args.out_dir / f"{safe_name}.safetensors"
 
-    mx.save_safetensors(str(target), arrays)
+    metadata = {
+        "variant": args.variant,
+        "prompt": args.prompt,
+        "seed": str(args.seed),
+        "num_steps": str(steps),
+        "guidance": "none" if cfg is None else str(cfg),
+        "quantize": "bf16" if bits is None else str(bits),
+        "watchdog_ceiling_bytes": str(watchdog.policy["ceiling_bytes"]),
+    }
+    if args.variant in _FAMILY:
+        metadata["family"] = _FAMILY[args.variant]
+    mx.save_safetensors(str(target), arrays, metadata=metadata)
     sidecar = _write_sha256_sidecar(target)
 
     print(f"Wrote {target} ({target.stat().st_size} bytes)")

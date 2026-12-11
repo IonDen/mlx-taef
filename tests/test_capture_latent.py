@@ -6,6 +6,8 @@ sha256-sidecar generation run for real against tmp_path.
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -263,7 +265,12 @@ def test_capture_watchdog_breach_reason_counts_retained_cache_toward_the_ceiling
 
 
 def _install_capture_watchdog_with_fake_mlx(
-    monkeypatch, tmp_path: Path, *, active_bytes: object, cache_bytes: int
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    active_bytes: object,
+    cache_bytes: int,
+    variant: str = "flux1-dev",
 ) -> tuple[object, list[dict[str, object]]]:
     """Run the real capture watchdog thread against a fake MLX memory API (32 GiB device).
 
@@ -295,9 +302,11 @@ def _install_capture_watchdog_with_fake_mlx(
         stop_event.set()
 
     monkeypatch.setattr(cl, "_commit_capture_watchdog_abort", _record_abort)
-    watchdog = cl._install_capture_watchdog("flux1-dev", tmp_path, interval_s=0.005)
+    watchdog = cl._install_capture_watchdog(variant, tmp_path, interval_s=0.005)
     watchdog._thread.join(timeout=5)
-    assert not watchdog._thread.is_alive(), "watchdog thread never reached the abort path"
+    alive = watchdog._thread.is_alive()
+    watchdog.stop()  # a thread that never aborted must not leak into the next test's recorder
+    assert not alive, "watchdog thread never reached the abort path"
     return watchdog, payloads
 
 
@@ -320,6 +329,55 @@ def test_capture_watchdog_aborts_on_active_plus_cache_and_records_both(
     assert payload["cache_memory_bytes"] == cache
     assert payload["total_memory_bytes"] == active + cache
     assert payload["ceiling_bytes"] == 28 * 1024**3
+
+
+@pytest.mark.parametrize("variant", ["flux3-image-klein", "flux3-image-klein-base"])
+def test_flux3_capture_watchdog_aborts_at_24_gib_on_a_32_gib_machine(
+    monkeypatch, tmp_path: Path, variant: str
+) -> None:
+    """Catches: a bf16 FLUX 3 capture allowed to climb to the generic 28 GiB ceiling (the
+    paging zone on this machine); 20 GiB active + 4.5 GiB cache must already abort."""
+    active = 20 * 1024**3
+    cache = 4 * 1024**3 + 512 * 1024**2
+    _, payloads = _install_capture_watchdog_with_fake_mlx(
+        monkeypatch, tmp_path, active_bytes=active, cache_bytes=cache, variant=variant
+    )
+
+    assert len(payloads) == 1
+    assert payloads[0]["reason"] == "memory_ceiling"
+    assert payloads[0]["variant"] == variant
+    assert payloads[0]["ceiling_bytes"] == 24 * 1024**3
+
+
+@pytest.mark.parametrize(
+    ("variant", "memory_gib", "ceiling_gib"),
+    [
+        ("flux3-image-klein", 32, 24),
+        ("flux3-image-klein-base", 32, 24),
+        ("flux1-dev", 32, 28),
+        ("flux2-klein-base-4b", 32, 28),
+        ("z-image-turbo", 32, 28),
+        ("krea-2-turbo", 32, 28),
+        # A smaller machine keeps its own (lower) headroom ceiling: 24 GiB is a cap, not a floor.
+        ("flux3-image-klein", 16, 12),
+    ],
+)
+def test_capture_watchdog_ceiling_is_per_variant(
+    monkeypatch, tmp_path: Path, variant: str, memory_gib: int, ceiling_gib: int
+) -> None:
+    """Catches: the FLUX 3 cap applied to every variant, not applied at all, or raising a
+    small machine's ceiling above memory_size - 4 GiB."""
+    import scripts._capture_latent as cl
+
+    monkeypatch.setattr(cl.mx, "device_info", lambda: {"memory_size": memory_gib * 1024**3})
+    monkeypatch.setattr(cl.mx, "set_cache_limit", lambda n: 0)
+    monkeypatch.setattr(cl.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(cl.mx, "get_cache_memory", lambda: 0)
+
+    watchdog = cl._install_capture_watchdog(variant, tmp_path)
+    watchdog.stop()
+
+    assert watchdog.policy["ceiling_bytes"] == ceiling_gib * 1024**3
 
 
 def test_capture_watchdog_aborts_explicitly_when_a_memory_sample_fails(
@@ -393,3 +451,416 @@ def test_capture_watchdog_reports_the_observed_active_plus_cache_peak(
     assert watchdog.observed["peak_total_memory_bytes"] == 8
     assert watchdog.observed["peak_cache_memory_bytes"] == 6
     assert watchdog.observed["samples"] >= 3
+
+
+# ---------------------------------------------------------------------------
+# FLUX 3 Image Klein captures (fake model class; a real constructor fails the test)
+# ---------------------------------------------------------------------------
+
+
+def _real_mflux_model_classes() -> dict[str, type]:
+    """Every mflux model class `_capture` can construct (Flux1.from_name builds a Flux1)."""
+    from mflux.models.flux.variants.txt2img.flux import Flux1
+    from mflux.models.flux2.variants.txt2img.flux2_klein import Flux2Klein
+    from mflux.models.flux3.variants.txt2img.flux3_klein import Flux3Klein
+    from mflux.models.krea2.variants.txt2img.krea2 import Krea2
+    from mflux.models.z_image.variants.z_image import ZImage
+
+    return {
+        "Flux1": Flux1,
+        "Flux2Klein": Flux2Klein,
+        "Flux3Klein": Flux3Klein,
+        "ZImage": ZImage,
+        "Krea2": Krea2,
+    }
+
+
+def _refuse_real_model(*args: object, **kwargs: object) -> None:
+    raise AssertionError("a test reached a real mflux model constructor")
+
+
+@pytest.fixture(autouse=True)
+def _refuse_real_mflux_models(monkeypatch) -> None:
+    """Any test here that reaches a real mflux model constructor fails on the spot.
+
+    A real constructor would download or load gigabytes of weights; the fakes below replace
+    the class in its mflux module, so only a routing mistake can reach these guards. The
+    guards, not the environment, stop a load: huggingface_hub reads HF_HUB_OFFLINE once at
+    import (constants.py:185), so it has to be set on the pytest command line to count.
+    """
+    for cls in _real_mflux_model_classes().values():
+        monkeypatch.setattr(cls, "__init__", _refuse_real_model)
+
+
+@pytest.mark.parametrize("name", ["Flux1", "Flux2Klein", "Flux3Klein", "ZImage", "Krea2"])
+def test_the_real_model_guard_covers_every_constructor_capture_can_reach(name: str) -> None:
+    """Positive control for the guard: without it, a misrouted test would load real weights.
+    The identity check runs first, so an unguarded class fails here without being built."""
+    cls = _real_mflux_model_classes()[name]
+    assert cls.__init__ is _refuse_real_model, f"{name} is not guarded"
+
+    with pytest.raises(AssertionError, match="real mflux model constructor"):
+        cls(quantize=None, model_config=None)
+
+
+class _FakeFlux3Klein:
+    """Stands in for mflux's Flux3Klein: records how it was built and what it was asked to run.
+
+    `generate_image` fires the real CallbackRegistry's after-loop subscribers with a packed
+    `(1, (H/16)*(W/16), 128)` latent in bfloat16, so a capture that forgets the float32 cast
+    shows up. `token_count` overrides the token count to simulate a contract change.
+    """
+
+    built: ClassVar[list[dict[str, object]]] = []
+    generated: ClassVar[list[dict[str, object]]] = []
+    token_count: ClassVar[int | None] = None
+
+    def __init__(self, *, quantize: int | None = None, model_config: object = None) -> None:
+        import mlx.core as mx
+        from mflux.callbacks.callback_registry import CallbackRegistry
+
+        type(self).built.append({"quantize": quantize, "model_config": model_config})
+        self.callbacks = CallbackRegistry()
+        self.vae = SimpleNamespace(
+            bn=SimpleNamespace(
+                running_mean=mx.arange(128, dtype=mx.float32) / 8.0,
+                running_var=mx.arange(1, 129, dtype=mx.float32) / 4.0,
+            )
+        )
+
+    def generate_image(
+        self,
+        *,
+        seed: int,
+        prompt: str,
+        num_inference_steps: int | None,
+        height: int,
+        width: int,
+        guidance: float | None,
+    ) -> None:
+        import mlx.core as mx
+
+        type(self).generated.append(
+            {
+                "seed": seed,
+                "prompt": prompt,
+                "num_inference_steps": num_inference_steps,
+                "height": height,
+                "width": width,
+                "guidance": guidance,
+            }
+        )
+        tokens = type(self).token_count or (height // 16) * (width // 16)
+        latent = (mx.arange(tokens * 128).reshape(1, tokens, 128) / 1000.0).astype(mx.bfloat16)
+        for cb in self.callbacks.after_loop_callbacks():
+            cb.call_after_loop(seed=seed, prompt=prompt, latents=latent, config=None)
+
+
+@pytest.fixture
+def fake_flux3(monkeypatch) -> type[_FakeFlux3Klein]:
+    import mflux.models.flux3.variants.txt2img.flux3_klein as flux3_module
+
+    monkeypatch.setattr(_FakeFlux3Klein, "built", [])
+    monkeypatch.setattr(_FakeFlux3Klein, "generated", [])
+    monkeypatch.setattr(_FakeFlux3Klein, "token_count", None)
+    monkeypatch.setattr(flux3_module, "Flux3Klein", _FakeFlux3Klein)
+    return _FakeFlux3Klein
+
+
+@pytest.mark.parametrize(
+    ("variant", "config_name", "steps", "guidance"),
+    [
+        # mflux 0.24.0 flux3_klein_core.py:149-155: 16 steps for the distilled checkpoint and no
+        # guidance at all (supports_guidance=False); 50 steps and GUIDANCE_SCALE 3.5
+        # (cli/defaults/defaults.py:15) for Base.
+        ("flux3-image-klein", "flux3_image_klein", 16, None),
+        ("flux3-image-klein-base", "flux3_image_klein_base", 50, 3.5),
+    ],
+)
+def test_flux3_capture_builds_its_own_config_and_runs_mflux_sampling_defaults(
+    fake_flux3, variant: str, config_name: str, steps: int, guidance: float | None
+) -> None:
+    """Catches: Base captured with the distilled checkpoint (or the reverse), and a recipe that
+    differs from what mflux itself runs for that checkpoint."""
+    from mflux.models.common.config.model_config import ModelConfig
+    from scripts._capture_latent import _capture
+
+    _capture(
+        variant=variant,
+        prompt="a red apple on a wooden table",
+        seed=42,
+        height=512,
+        width=512,
+        num_steps=None,
+        guidance=None,
+    )
+
+    assert len(fake_flux3.built) == 1
+    assert fake_flux3.built[0]["model_config"] is getattr(ModelConfig, config_name)()
+    assert fake_flux3.generated == [
+        {
+            "seed": 42,
+            "prompt": "a red apple on a wooden table",
+            "num_inference_steps": steps,
+            "height": 512,
+            "width": 512,
+            "guidance": guidance,
+        }
+    ]
+
+
+def test_flux3_capture_returns_the_packed_float32_latent_size_and_bn_stats(fake_flux3) -> None:
+    """Catches: the latent saved in bf16 or unpacked, a missing height/width, or BN stats taken
+    from somewhere other than the model's own VAE."""
+    import mlx.core as mx
+    import numpy as np
+    from scripts._capture_latent import _capture
+
+    arrays = _capture(
+        variant="flux3-image-klein",
+        prompt="p",
+        seed=1,
+        height=256,
+        width=384,
+        num_steps=None,
+        guidance=None,
+    )
+
+    assert set(arrays) == {"latent", "bn_mean", "bn_var", "height", "width"}
+    assert arrays["latent"].shape == (1, 16 * 24, 128)
+    assert arrays["latent"].dtype == mx.float32
+    assert arrays["height"].tolist() == [256]
+    assert arrays["width"].tolist() == [384]
+    np.testing.assert_array_equal(np.array(arrays["bn_mean"]), np.arange(128) / 8.0)
+    np.testing.assert_array_equal(np.array(arrays["bn_var"]), np.arange(1, 129) / 4.0)
+
+
+def test_flux3_capture_refuses_a_latent_with_the_wrong_token_count(fake_flux3) -> None:
+    """Catches: saving a latent whose token count does not match the requested size (an mflux
+    contract change), which every later decode would misread."""
+    from scripts._capture_latent import _capture
+
+    fake_flux3.token_count = 1000
+    with pytest.raises(RuntimeError, match="1000"):
+        _capture(
+            variant="flux3-image-klein",
+            prompt="p",
+            seed=1,
+            height=512,
+            width=512,
+            num_steps=None,
+            guidance=None,
+        )
+
+
+def test_flux3_capture_runs_bf16_by_default_and_honours_quantize_8(fake_flux3, tmp_path) -> None:
+    """Catches: FLUX 3 silently captured at the older variants' 4-bit default, and a `--quantize`
+    flag that never reaches the model."""
+    from scripts import _capture_latent
+
+    with patch.object(_capture_latent, "_install_memory_caps"):
+        assert (
+            _capture_latent.main(["--variant", "flux3-image-klein", "--out-dir", str(tmp_path)])
+            == 0
+        )
+        assert (
+            _capture_latent.main(
+                ["--variant", "flux3-image-klein", "--out-dir", str(tmp_path), "--quantize", "8"]
+            )
+            == 0
+        )
+
+    assert [b["quantize"] for b in fake_flux3.built] == [None, 8]
+
+
+def test_main_writes_family_and_recipe_into_the_flux3_latent_file(fake_flux3, tmp_path) -> None:
+    """Catches: a FLUX 3 latent file that does not say which family made it (the full-VAE
+    reference would then decode it as FLUX.2 Klein), or one whose recipe cannot be read back."""
+    import mlx.core as mx
+    from scripts import _capture_latent
+
+    with patch.object(_capture_latent, "_install_memory_caps"):
+        code = _capture_latent.main(
+            ["--variant", "flux3-image-klein-base", "--out-dir", str(tmp_path), "--seed", "7"]
+        )
+
+    assert code == 0
+    target = tmp_path / "flux3_image_klein_base.safetensors"
+    arrays, metadata = mx.load(str(target), return_metadata=True)
+    assert arrays["latent"].shape == (1, 1024, 128)
+    assert arrays["latent"].dtype == mx.float32
+    assert metadata["family"] == "flux3-image-klein-base"
+    assert metadata["variant"] == "flux3-image-klein-base"
+    assert metadata["seed"] == "7"
+    assert metadata["num_steps"] == "50"
+    assert metadata["guidance"] == "3.5"
+    assert metadata["quantize"] == "bf16"
+    sidecar = (tmp_path / "flux3_image_klein_base.safetensors.sha256").read_text()
+    assert sidecar.split()[0] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def test_main_records_no_guidance_for_the_distilled_flux3_checkpoint(fake_flux3, tmp_path) -> None:
+    """Catches: the record naming a guidance value mflux never applied (distilled FLUX 3 has none)."""
+    import mlx.core as mx
+    from scripts import _capture_latent
+
+    with patch.object(_capture_latent, "_install_memory_caps"):
+        _capture_latent.main(["--variant", "flux3-image-klein", "--out-dir", str(tmp_path)])
+
+    _, metadata = mx.load(str(tmp_path / "flux3_image_klein.safetensors"), return_metadata=True)
+    assert metadata["family"] == "flux3-image-klein"
+    assert metadata["num_steps"] == "16"
+    assert metadata["guidance"] == "none"
+
+
+def test_guidance_is_refused_for_the_distilled_flux3_checkpoint_before_any_build(
+    fake_flux3, tmp_path
+) -> None:
+    """Catches: `--guidance 2.0 --variant flux3-image-klein` accepted and written into the
+    latent file as 2.0 while mflux ran with none (flux3_klein_core.py:149-155)."""
+    from scripts import _capture_latent
+
+    with (
+        patch.object(_capture_latent, "_install_memory_caps") as caps,
+        pytest.raises(SystemExit),
+    ):
+        _capture_latent.main(
+            ["--variant", "flux3-image-klein", "--out-dir", str(tmp_path), "--guidance", "2.0"]
+        )
+    assert fake_flux3.built == []
+    assert caps.call_count == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_capture_refuses_guidance_for_the_distilled_flux3_checkpoint(fake_flux3) -> None:
+    """Catches: a direct `_capture` call building the model with a guidance mflux drops."""
+    from scripts._capture_latent import _capture
+
+    with pytest.raises(ValueError, match="guidance"):
+        _capture(
+            variant="flux3-image-klein",
+            prompt="p",
+            seed=1,
+            height=256,
+            width=256,
+            num_steps=None,
+            guidance=2.0,
+        )
+    assert fake_flux3.built == []
+
+
+def test_guidance_is_refused_for_z_image_turbo_before_any_build(tmp_path, capsys) -> None:
+    """Catches: `--guidance 2.0 --variant z-image-turbo` accepted and written into the latent
+    file as 2.0 while mflux 0.24 forced 0.0 for the distilled Turbo checkpoint
+    (z_image.py:70-72, supports_guidance=False)."""
+    from scripts import _capture_latent
+
+    with (
+        patch.object(_capture_latent, "_install_memory_caps") as caps,
+        pytest.raises(SystemExit) as exited,
+    ):
+        _capture_latent.main(
+            ["--variant", "z-image-turbo", "--out-dir", str(tmp_path), "--guidance", "2.0"]
+        )
+    assert exited.value.code == 2
+    assert "z-image-turbo runs without guidance; drop --guidance" in capsys.readouterr().err
+    assert caps.call_count == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_z_image_turbo_recipe_refuses_a_guidance_override_and_keeps_its_default() -> None:
+    """Catches: the refusal living only in `main`, so a direct `_capture` call builds the model
+    with a guidance mflux drops; or the refusal also catching the default (no override), which
+    would stop every Turbo capture."""
+    from scripts._capture_latent import _resolve_recipe
+
+    with pytest.raises(ValueError, match="z-image-turbo runs without guidance"):
+        _resolve_recipe("z-image-turbo", None, 2.0, None)
+    assert _resolve_recipe("z-image-turbo", None, None, None) == (4, 0.0, 4)
+
+
+def test_guidance_override_still_runs_and_is_recorded_for_flux3_base(fake_flux3, tmp_path) -> None:
+    """Catches: the distilled-only refusal also refusing Base, which does apply guidance."""
+    import mlx.core as mx
+    from scripts import _capture_latent
+
+    with patch.object(_capture_latent, "_install_memory_caps"):
+        code = _capture_latent.main(
+            ["--variant", "flux3-image-klein-base", "--out-dir", str(tmp_path), "--guidance", "2.0"]
+        )
+
+    assert code == 0
+    assert fake_flux3.generated[0]["guidance"] == 2.0
+    _, metadata = mx.load(
+        str(tmp_path / "flux3_image_klein_base.safetensors"), return_metadata=True
+    )
+    assert metadata["guidance"] == "2.0"
+
+
+@pytest.mark.parametrize(
+    ("variant", "ceiling"), [("flux3-image-klein", "25769803776"), ("flux1-dev", "30064771072")]
+)
+def test_main_records_the_watchdog_ceiling_in_the_latent_metadata(
+    monkeypatch, tmp_path: Path, variant: str, ceiling: str
+) -> None:
+    """Catches: a latent file that cannot say which memory ceiling its capture ran under
+    (24 GiB for FLUX 3, 28 GiB otherwise, on a 32 GiB device)."""
+    import mlx.core as mx
+    import scripts._capture_latent as cl
+
+    monkeypatch.setattr(cl.mx, "device_info", lambda: {"memory_size": 32 * 1024**3})
+
+    def _fake_capture(**kwargs: object) -> dict[str, mx.array]:
+        return {"latent": mx.zeros((1, 4, 128)), "height": mx.array([32], dtype=mx.int32)}
+
+    with (
+        patch.object(cl, "_capture", side_effect=_fake_capture),
+        patch.object(cl, "_install_memory_caps"),
+    ):
+        assert cl.main(["--variant", variant, "--out-dir", str(tmp_path)]) == 0
+
+    _, metadata = mx.load(
+        str(tmp_path / f"{variant.replace('-', '_')}.safetensors"), return_metadata=True
+    )
+    assert metadata["watchdog_ceiling_bytes"] == ceiling
+
+
+def test_main_tags_a_new_flux2_klein_capture_with_its_family(tmp_path: Path) -> None:
+    """Catches: a FLUX.2 Klein capture written without the family field, so a run that mixes
+    families cannot tell the files apart without guessing from the absence of a field."""
+    import mlx.core as mx
+    from scripts import _capture_latent
+
+    def _fake_capture(**kwargs: object) -> dict[str, mx.array]:
+        return {
+            "latent": mx.zeros((1, 1024, 128)),
+            "height": mx.array([512], dtype=mx.int32),
+            "width": mx.array([512], dtype=mx.int32),
+        }
+
+    with (
+        patch.object(_capture_latent, "_capture", side_effect=_fake_capture),
+        patch.object(_capture_latent, "_install_memory_caps"),
+    ):
+        _capture_latent.main(["--variant", "flux2-klein-base-4b", "--out-dir", str(tmp_path)])
+
+    _, metadata = mx.load(str(tmp_path / "flux2_klein_base_4b.safetensors"), return_metadata=True)
+    assert metadata["family"] == "flux2-klein"
+    assert metadata["quantize"] == "4"
+
+
+def test_quantize_is_refused_for_the_variants_that_always_run_at_4_bits(tmp_path: Path) -> None:
+    """Catches: `--quantize 8 --variant flux1-dev` accepted, recorded as 8 bits in the latent
+    file, and then run at the hardcoded 4 bits anyway."""
+    from scripts import _capture_latent
+
+    with (
+        patch.object(_capture_latent, "_capture") as capture,
+        patch.object(_capture_latent, "_install_memory_caps"),
+        pytest.raises(SystemExit),
+    ):
+        _capture_latent.main(
+            ["--variant", "flux1-dev", "--out-dir", str(tmp_path), "--quantize", "8"]
+        )
+    assert capture.call_count == 0
+    assert list(tmp_path.iterdir()) == []
