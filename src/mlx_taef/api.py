@@ -204,7 +204,14 @@ class TAEF1(Taef):
 
 
 class TAEF2(Taef):
-    """TAEF2 for FLUX.2 Klein."""
+    """TAEF2 for FLUX.2 Klein and FLUX 3 Image Klein.
+
+    FLUX 3 Image Klein uses the FLUX.2-dev VAE file and latent layout. TAEF2's decode of one
+    512x512 image's final latent was compared with the full FLUX 3 VAE's decode; COMPARISON.md
+    gives the figures (https://github.com/IonDen/mlx-taef/blob/main/COMPARISON.md). The FLUX 3
+    Image Klein base model shares that VAE and latent layout; no image from the base model was
+    measured.
+    """
 
     _kernel = KERNELS["taef2"]
 

@@ -3,10 +3,17 @@
 Provides:
 - `unpack_flux2_latent`: convert mflux's packed FLUX.2 latents to TAEF2-compatible NHWC.
 - `LivePreviewCallback`: drop-in mflux callback that writes preview PNGs every N steps.
-  Supports FLUX.1 (``variant='taef1'``), FLUX.2 Klein (``variant='taef2'``), Z-Image /
-  Z-Image-Turbo (``variant='zimage'``, reuses TAEF1 weights), Qwen-Image / Qwen-Image-Edit
+  Supports FLUX.1 (``variant='taef1'``), FLUX.2 Klein and FLUX 3 Image Klein
+  (``variant='taef2'``; FLUX 3 Image Klein uses the FLUX.2-dev VAE file and latent layout),
+  Z-Image / Z-Image-Turbo
+  (``variant='zimage'``, reuses TAEF1 weights), Qwen-Image / Qwen-Image-Edit
   (``variant='qwen-image'``, via taew2.1), and Krea 2 (``variant='krea2'``, shares the
   qwen-image taew2.1 weights).
+
+FLUX 3 Image Klein: TAEF2's decode of one 512x512 image's final latent was compared with the
+full FLUX 3 VAE's decode; COMPARISON.md gives the figures
+(https://github.com/IonDen/mlx-taef/blob/main/COMPARISON.md).
+The base model shares that VAE and latent layout; no image from the base model was measured.
 
 Install with: `pip install "mlx-taef[mflux]"`.
 """
@@ -180,14 +187,15 @@ class LivePreviewCallback:
             relied on it. For other variants it is a no-op and logs an info line. Explicit
             `bn_mean`/`bn_var` take precedence and carry the same warning.
         variant: which tiny decoder to run. Default None: with `flux` given, it is inferred
-            from the model's `model_config` (FLUX.1 family -> 'taef1', FLUX.2 Klein ->
-            'taef2', Z-Image -> 'zimage', Qwen-Image / Qwen-Image-Edit -> 'qwen-image',
-            Krea 2 -> 'krea2'); a model outside those families raises
-            `UnsupportedMfluxModelError` before any weights load. With no `flux`, None means
-            'taef2'. An explicit value always wins: 'taef1' (FLUX.1), 'taef2' (FLUX.2 Klein),
-            'zimage' (Z-Image / Z-Image-Turbo, which reuses TAEF1's weights), 'qwen-image'
-            (via taew2.1), or 'krea2' (which shares the qwen-image taew2.1 weights). The
-            resolved choice is readable as `callback.variant`.
+            from the model's `model_config` (FLUX.1 family -> 'taef1', FLUX.2 Klein and
+            FLUX 3 Image Klein -> 'taef2', Z-Image -> 'zimage', Qwen-Image /
+            Qwen-Image-Edit -> 'qwen-image', Krea 2 -> 'krea2'); a model outside those
+            families raises `UnsupportedMfluxModelError` before any weights load. With no
+            `flux`, None means 'taef2'. An explicit value always wins: 'taef1' (FLUX.1),
+            'taef2' (FLUX.2 Klein, and FLUX 3 Image Klein, which uses the FLUX.2-dev VAE file
+            and latent layout), 'zimage' (Z-Image / Z-Image-Turbo, which reuses TAEF1's weights),
+            'qwen-image' (via taew2.1), or 'krea2' (which shares the qwen-image taew2.1
+            weights). The resolved choice is readable as `callback.variant`.
         every: emit a preview every Nth iteration. Default 5. When
             `numbered_frames=True` this is forced to 1 so the gallery
             captures every step.
@@ -195,6 +203,9 @@ class LivePreviewCallback:
             (default) it's overwritten each emission. In numbered-frame
             mode it's used as a template — `step{NN}` is inserted before
             the extension and `saved_paths` lists every written file.
+            It can be reassigned after construction (`callback.save_to = ...`),
+            for example to write each seed's previews to their own path; the
+            next preview uses the new path.
         numbered_frames: when True, emit one image per step into a
             gallery (`<stem>_step00.<ext>`, `<stem>_step01.<ext>`, …)
             instead of overwriting a single path. Used by the v0.2.0
@@ -215,8 +226,9 @@ class LivePreviewCallback:
             previews for the current generation; ``"raise"`` propagates it. Constructor
             validation always raises regardless of this setting.
         preview_source: what a preview decodes. ``"auto"`` (default) decodes the model's
-            per-step prediction of the finished image when mflux offers one (mflux 0.20+, Krea 2
-            today), which is recognizable from the first steps, and the in-loop latent otherwise.
+            per-step prediction of the finished image when mflux offers one (of the models
+            this callback previews, mflux 0.24 offers it for Krea 2), which is recognizable
+            from the first steps, and the in-loop latent otherwise.
             ``"latents"`` always decodes the in-loop latent, e.g. to inspect a sampler. The
             source of the latest preview written is readable as `last_preview_source` (None
             until the first preview of a generation is saved).
@@ -346,8 +358,8 @@ class LivePreviewCallback:
             logger.warning(
                 "Applying the Flux2VAE batch-norm inverse before TAEF2 (resolved_bn=%r) gives "
                 "lower fidelity against the full VAE decode than the default normalized latent "
-                "(measured SSIM 0.59 vs 0.92). Drop auto_bn=True / bn_mean / bn_var unless you "
-                "depend on the old look.",
+                "(measured SSIM 0.59 vs 0.92 on a 512x512 FLUX.2 Klein base 4B latent). Drop "
+                "auto_bn=True / bn_mean / bn_var unless you depend on the old look.",
                 self.resolved_bn,
             )
         self._iter = 0
@@ -411,10 +423,11 @@ class LivePreviewCallback:
     ) -> None:
         """Decode + save a preview every Nth iteration (counted by our own iter, not `t`).
 
-        mflux 0.20+ passes `denoised`, the model's prediction of the finished image, only to a
-        callback that declares a parameter by that name, and only for models that compute one
-        (Krea 2 today), in the same layout as `latents`; a prediction in any other layout is
-        ignored and the latent decoded instead. Older mflux never passes it.
+        mflux passes `denoised`, the model's prediction of the finished image, only to a
+        callback that declares a parameter by that name, and only for models that compute one;
+        of the models this callback previews, mflux 0.24 computes it for Krea 2. It must have
+        the layout of `latents`: a prediction in any other layout is ignored and the latent
+        decoded instead, as it is for a model that sends none.
         mflux reads the signature of the method it calls, so a subclass that overrides this
         method must declare `denoised` too and pass it on, or the prediction never arrives.
         Any other keyword a later mflux passes is accepted and ignored, as in `call_before_loop`.
