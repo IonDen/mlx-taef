@@ -196,7 +196,9 @@ def test_default_taef2_identity_path_logs_no_warning(offline_taef2: object, capl
 def test_opting_into_the_bn_inverse_warns_about_fidelity(
     offline_taef2: object, caplog, opt_in: str
 ) -> None:
-    """Catches: a caller silently opting in to the lower-fidelity domain."""
+    """Catches: a caller silently opting in to the lower-fidelity domain, or the warning quoting
+    its SSIM figures without the model they were measured on, so a FLUX 3 run reads a FLUX.2
+    Klein figure as its own."""
     import logging
 
     kwargs: dict[str, object] = (
@@ -210,6 +212,7 @@ def test_opting_into_the_bn_inverse_warns_about_fidelity(
     assert cb.resolved_bn == opt_in
     fidelity_warnings = [m for m in caplog.messages if "lower fidelity" in m]
     assert len(fidelity_warnings) == 1
+    assert "SSIM 0.59 vs 0.92 on a 512x512 FLUX.2 Klein base 4B latent" in fidelity_warnings[0]
 
 
 def test_explicit_bn_stats_on_a_non_taef2_variant_do_not_claim_a_fidelity_cost(
@@ -1419,7 +1422,7 @@ def test_strict_error_policy_emits_preview_on_success(
 
 
 # ---------------------------------------------------------------------------
-# Variant inference from the mflux model (0084)
+# Variant inference from the mflux model
 # ---------------------------------------------------------------------------
 
 
@@ -1533,6 +1536,145 @@ def test_inferred_variant_survives_the_real_mflux_model_config(offline_taef2: ob
     callback = LivePreviewCallback(flux=flux)
 
     assert callback.variant == "taef2"
+
+
+# ---------------------------------------------------------------------------
+# FLUX 3 Image Klein through the TAEF2 binding
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _FakeFlux3Model:
+    """An mflux FLUX 3 Image Klein model as the callback sees it: the real `ModelConfig` the
+    mflux initializer sets, and (for the batch-norm opt-in) a `vae.bn` like `Flux2VAE.bn`.
+    Nothing here builds or loads an mflux model."""
+
+    model_config: object
+    vae: _FakeVAE | None = None
+
+
+@pytest.mark.parametrize("factory", ["flux3_image_klein", "flux3_image_klein_base"])
+def test_a_flux_3_image_klein_model_gets_the_taef2_preview(
+    offline_taef2: object, factory: str
+) -> None:
+    """`LivePreviewCallback(flux=model)` with the real mflux 0.24 `ModelConfig` of both FLUX 3
+    Image Klein models. Catches: the taef2 binding not claiming FLUX 3, so the callback raises
+    `UnsupportedMfluxModelError` at construction instead of previewing."""
+    from mflux.models.common.config.model_config import ModelConfig
+
+    from mlx_taef.integrations.mflux import LivePreviewCallback
+
+    callback = LivePreviewCallback(flux=_FakeFlux3Model(getattr(ModelConfig, factory)()))
+
+    assert callback.variant == "taef2"
+    assert callback.model is offline_taef2
+
+
+def _flux3_preview_through_real_dispatcher(
+    cb: LivePreviewCallback, model_config: object, height: int, width: int
+) -> mx.array:
+    """Run one step through mflux's real `GenerationContext.in_loop` with the in-loop latent
+    mflux's own `Flux3LatentCreator.create_noise` builds (flux3_latent_creator.py:21-26:
+    `(1, (H//16)*(W//16), 128)` float32), as `flux3_klein_core.py:115` calls the hook. Returns
+    the latent handed over."""
+    from mflux.callbacks.callback_registry import CallbackRegistry
+    from mflux.callbacks.generation_context import GenerationContext
+    from mflux.models.common.config.config import Config
+    from mflux.models.flux3.latent_creator.flux3_latent_creator import Flux3LatentCreator
+
+    registry = CallbackRegistry()
+    registry.register(cb)
+    cfg = Config(model_config=model_config, height=height, width=width)  # type: ignore[arg-type]
+    ctx = GenerationContext(registry, 7, "p", cfg)
+    latents = Flux3LatentCreator.create_noise(7, height, width)
+    assert latents.shape == (1, (height // 16) * (width // 16), 128)
+    ctx.before_loop(latents)
+    ctx.in_loop(0, latents)
+    return latents
+
+
+def _decode_mflux_flux3_unpack(cb: LivePreviewCallback, nchw_32: mx.array) -> np.ndarray:
+    """Decode an mflux-unpacked `(1, 32, 2h, 2w)` latent with the callback's own TAEF2."""
+    return np.array(cb.model.decode_image(mx.transpose(nchw_32, (0, 2, 3, 1)))[0])
+
+
+def test_a_flux_3_step_through_the_real_dispatcher_writes_a_full_size_taef2_preview(
+    offline_taef2: object, tmp_path: Path
+) -> None:
+    """A 48x80 FLUX 3 Image Klein step: the callback is built from the real FLUX 3 config, the
+    dims come from mflux's pixel Config at fire time (48//16 x 80//16 = 3x5 tokens), the unpack
+    gives a 6x10 32-channel latent and TAEF2 upsamples 8x to 48x80 pixels. The pixels equal
+    TAEF2 on mflux's own FLUX 3 unpack (`Flux3LatentCreator.unpack_latents`,
+    flux3_latent_creator.py:42-50, then `Flux2VAE._unpatchify_latents`, vae.py:81-87).
+    Catches: FLUX 3 refused at construction, a wrong token-grid divisor or an h/w swap (wrong
+    image size on this non-square grid), or an unpack that scrambles channels (wrong pixels)."""
+    from mflux.models.common.config.model_config import ModelConfig
+    from mflux.models.flux2.model.flux2_vae.vae import Flux2VAE
+    from mflux.models.flux3.latent_creator.flux3_latent_creator import Flux3LatentCreator
+    from PIL import Image
+
+    from mlx_taef.integrations.mflux import LivePreviewCallback
+
+    height, width = 48, 80
+    model_config = ModelConfig.flux3_image_klein()
+    cb = LivePreviewCallback(
+        flux=_FakeFlux3Model(model_config), every=1, save_to=tmp_path / "p.png", on_error="raise"
+    )
+    latents = _flux3_preview_through_real_dispatcher(cb, model_config, height, width)
+
+    assert cb.last_preview_source == "latents"
+    written = Image.open(tmp_path / "p.png")
+    assert written.size == (width, height)
+    mflux_unpacked = Flux2VAE._unpatchify_latents(
+        Flux3LatentCreator.unpack_latents(latents, height, width)
+    )
+    assert np.array_equal(np.array(written), _decode_mflux_flux3_unpack(cb, mflux_unpacked))
+
+
+def test_a_flux_3_preview_with_auto_bn_applies_the_vae_batch_norm_inverse(
+    offline_taef2: object, tmp_path: Path
+) -> None:
+    """`auto_bn=True` on a FLUX 3 model whose `vae.bn` carries per-channel statistics: the
+    preview is TAEF2 on mflux's own `Flux2VAE.unpack_packed_latents` (vae.py:60-68: BN inverse
+    in the 128-channel patchified space, then unpatchify), which FLUX 3 decode uses
+    (flux3_latent_creator.py:61-66). Catches: the opt-in ignored for an inferred FLUX 3 variant
+    (pixels equal the no-BN decode), or the inverse moved after the unpatchify, where the 128
+    statistics meet 32 channels and the step raises a broadcast error (`on_error="raise"`)
+    before any preview is written."""
+    from types import SimpleNamespace
+
+    from mflux.models.common.config.model_config import ModelConfig
+    from mflux.models.flux2.model.flux2_vae.vae import Flux2VAE
+    from mflux.models.flux3.latent_creator.flux3_latent_creator import Flux3LatentCreator
+    from PIL import Image
+
+    from mlx_taef.integrations.mflux import LivePreviewCallback
+
+    height, width = 48, 80
+    bn = _FakeBN(
+        running_mean=mx.arange(128).astype(mx.float32) / 64.0 - 1.0,
+        running_var=mx.arange(128).astype(mx.float32) / 32.0 + 0.5,
+        eps=1e-4,
+    )
+    model_config = ModelConfig.flux3_image_klein_base()
+    cb = LivePreviewCallback(
+        flux=_FakeFlux3Model(model_config, vae=_FakeVAE(bn=bn)),
+        auto_bn=True,
+        every=1,
+        save_to=tmp_path / "p.png",
+        on_error="raise",
+    )
+    assert cb.variant == "taef2"
+    assert cb.resolved_bn == "auto"
+    latents = _flux3_preview_through_real_dispatcher(cb, model_config, height, width)
+
+    nchw_128 = Flux3LatentCreator.unpack_latents(latents, height, width)
+    vae_like = SimpleNamespace(bn=bn, _unpatchify_latents=Flux2VAE._unpatchify_latents)
+    with_inverse = Flux2VAE.unpack_packed_latents(vae_like, nchw_128)  # type: ignore[arg-type]
+    without_inverse = Flux2VAE._unpatchify_latents(nchw_128)
+    written = np.array(Image.open(tmp_path / "p.png"))
+    assert np.array_equal(written, _decode_mflux_flux3_unpack(cb, with_inverse))
+    assert not np.array_equal(written, _decode_mflux_flux3_unpack(cb, without_inverse))
 
 
 def test_bad_variant_message_names_the_resolved_value_not_the_argument(

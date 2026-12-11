@@ -1,4 +1,7 @@
-"""FLUX.1 / FLUX.2 model kernels and their mflux latent unpacks."""
+"""FLUX.1 / FLUX.2 model kernels and their mflux latent unpacks.
+
+FLUX 3 Image Klein previews through the TAEF2 kernel and the FLUX.2 unpack.
+"""
 
 import mlx.core as mx
 
@@ -137,10 +140,36 @@ TAEF2 = ModelKernel(
             "flux2-klein-base-9b",
             "flux2-base-9b",
             "klein-base-9b",
+            # mflux 0.24.0 aliases of FLUX 3 Image Klein and its base model. FLUX 3 packs its
+            # in-loop latent exactly like FLUX.2 Klein (mflux's `Flux3LatentCreator.pack_latents`
+            # is `Flux2LatentCreator.pack_latents`: 2x2 patchify, 128 normalized channels,
+            # H/16 x W/16 tokens), so the FLUX.2 unpack applies. FLUX 3 Image Klein loads the
+            # same VAE file as FLUX.2-dev, Hub sha256 (read 2026-11-23, 336,213,556 bytes)
+            # d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5.
+            # FLUX.2 Klein ships a half-size (bf16) VAE file. On 2026-12-11 its 251 tensors
+            # (black-forest-labs/FLUX.2-klein-4B, vae/diffusion_pytorch_model.safetensors) were
+            # compared with Comfy-Org/Lens vae/flux2-vae.safetensors, the file with the sha256
+            # above: all 251 equal after a bf16 cast (record in the repository at
+            # _artifacts/compare_vae_values/result.json). FLUX.2-dev's own file was not
+            # compared. One 512x512 FLUX 3 Image Klein image's final latent was compared with
+            # the full FLUX 3 VAE (figures in COMPARISON.md). The base model shares that VAE
+            # and latent layout; no image from the base model was measured.
+            "flux3-image-klein",
+            "flux3-klein",
+            "flux3",
+            "flux-3-image-klein",
+            "flux3-image-klein-base",
+            "flux3-klein-base",
+            "flux3-base",
+            "flux-3-image-klein-base",
         ),
         unpack=unpack_flux2_latent,
         packed_latent_downscale=16,
-        mflux_model_name_prefixes=("black-forest-labs/FLUX.2-klein",),
+        # The FLUX 3 prefix also claims `black-forest-labs/flux-3-image-klein-base`.
+        mflux_model_name_prefixes=(
+            "black-forest-labs/FLUX.2-klein",
+            "black-forest-labs/flux-3-image-klein",
+        ),
     ),
     memory_cap_hint_gb=2,
     midblock_gn=True,

@@ -9,6 +9,7 @@ dropped. A new model the resolver refuses is listed in an `UnclassifiedMfluxMode
 pytest warnings summary) without failing, until someone classifies it here.
 """
 
+import re
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -96,7 +97,17 @@ def test_every_mflux_registry_entry_resolves_to_its_kernel_or_is_rejected(
 # - krea-2-controlnet-depth: Krea 2 Turbo plus a depth ControlNet on the same transformer and VAE.
 # - Qwen-Image 2.1 (Turbo, ControlNet union): the 64-channel 2.1 VAE taew2.1 cannot decode; its
 #   in-loop latent has the same (1, N, 64) shape as Qwen-Image's, so a claim would decode garbage.
-# - FLUX 3 Image Klein (and base): no shown equivalence with the FLUX.2 Klein latent taef2 reads.
+# - FLUX 3 Image Klein (and base): taef2. mflux 0.24.0 packs its in-loop latent exactly like
+#   FLUX.2 Klein (`Flux3LatentCreator.pack_latents` is `Flux2LatentCreator.pack_latents`, the same
+#   2x2 patchify, 128 normalized channels, H/16 x W/16 tokens), so the FLUX.2 unpack applies by
+#   source reading. FLUX 3 Image Klein loads the same VAE file as FLUX.2-dev, Hub sha256 (read
+#   2026-11-23, 336,213,556 bytes) d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5.
+#   FLUX.2 Klein ships a half-size (bf16) VAE file. On 2026-12-11 its 251 tensors
+#   (black-forest-labs/FLUX.2-klein-4B, vae/diffusion_pytorch_model.safetensors) were compared
+#   with Comfy-Org/Lens vae/flux2-vae.safetensors, the file with the sha256 above: all 251 equal
+#   after a bf16 cast. FLUX.2-dev's own file was not compared.
+#   TAEF2 previews of a real FLUX 3 Image Klein generation were checked against the full FLUX 3
+#   VAE (COMPARISON.md); the base model shares that VAE and latent layout but was not generated.
 # - Ming-Image 0.1 Design: no tiny decoder for it.
 _MFLUX_0_23_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     "qwen-image-edit-2511": (
@@ -132,12 +143,12 @@ _MFLUX_0_23_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     "flux3-image-klein": (
         "black-forest-labs/flux-3-image-klein",
         ["flux3-image-klein", "flux3-klein", "flux3", "flux-3-image-klein"],
-        None,
+        "taef2",
     ),
     "flux3-image-klein-base": (
         "black-forest-labs/flux-3-image-klein-base",
         ["flux3-image-klein-base", "flux3-klein-base", "flux3-base", "flux-3-image-klein-base"],
-        None,
+        "taef2",
     ),
     "ming-image-design": (
         "inclusionAI/Ming-Image-0.1-Design",
@@ -184,9 +195,9 @@ def test_an_mflux_0_21_to_0_24_model_resolves_to_its_kernel_or_is_rejected(
 ) -> None:
     """What `LivePreviewCallback(flux=model)` decides for each model mflux 0.21 to 0.24 added,
     from the config mflux builds for it. Catches: a family prefix widened so it claims a model
-    with another latent (`Qwen/Qwen-Image` claiming `Qwen/Qwen-Image-2.1-Turbo`, a FLUX prefix
-    claiming FLUX 3), which previews garbage instead of refusing before any weights load; or a
-    prefix narrowed so the 2511 edit model or the Krea 2 ControlNet is refused."""
+    with another latent (`Qwen/Qwen-Image` claiming `Qwen/Qwen-Image-2.1-Turbo`), which previews
+    garbage instead of refusing before any weights load; or a binding narrowed so the 2511 edit
+    model, the Krea 2 ControlNet or a FLUX 3 Image Klein model is refused."""
     config = _FakeModelConfig(model_name=model_name, aliases=aliases, base_model=None)
     if expected is None:
         with pytest.raises(UnsupportedMfluxModelError, match=model_name.replace(".", r"\.")):
@@ -208,8 +219,8 @@ def test_each_alias_of_an_mflux_0_21_to_0_24_model_resolves_alone(
 ) -> None:
     """A local checkout of one of these models carries a filesystem path as its name, so only
     its alias can decide. Catches: a supported model's alias missing from its kernel (the Krea 2
-    ControlNet's `krea-2-controlnet` refused), or a 2.1 / FLUX 3 / Ming alias registered on a
-    kernel that cannot decode that latent."""
+    ControlNet's `krea-2-controlnet` or FLUX 3's `flux3-base` refused), or a 2.1 / Ming alias
+    registered on a kernel that cannot decode that latent."""
     config = _FakeModelConfig(model_name=f"/Users/me/models/{key}", aliases=[alias])
     if expected is None:
         with pytest.raises(UnsupportedMfluxModelError):
@@ -227,6 +238,44 @@ def test_base_model_wins_over_a_mirror_model_name() -> None:
         base_model="black-forest-labs/FLUX.2-klein-4B",
     )
     assert resolve_kernel_from_model_config(config) is KERNELS["taef2"]
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ["black-forest-labs/flux-3-image-klein", "black-forest-labs/flux-3-image-klein-base"],
+)
+def test_a_flux_3_image_klein_model_name_alone_resolves_to_taef2(model_name: str) -> None:
+    """mflux 0.24.0's two FLUX 3 Image Klein model names (`model_config.py:539-574`) with no
+    aliases, so only the name prefix arm can decide. Catches: the FLUX 3 name prefix missing
+    from the taef2 binding (a config carrying its alias list still resolves through the alias
+    arm and hides it), or a prefix that stops at `-klein-base` and leaves the distilled model
+    refused."""
+    assert resolve_kernel_for_mflux(model_name=model_name, aliases=()) is KERNELS["taef2"]
+
+
+def test_a_flux_3_image_klein_mirror_resolves_through_its_base_model() -> None:
+    """Catches: a pre-quantized FLUX 3 mirror whose `model_name` matches nothing being refused
+    although its `base_model` names the canonical FLUX 3 Image Klein base repo."""
+    assert (
+        resolve_kernel_for_mflux(
+            model_name="someone/flux3-klein-base-mlx-4bit",
+            base_model="black-forest-labs/flux-3-image-klein-base",
+            aliases=(),
+        )
+        is KERNELS["taef2"]
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name", ["black-forest-labs/flux-3-image-pro", "black-forest-labs/flux-3"]
+)
+def test_a_flux_3_model_outside_image_klein_is_refused(model_name: str) -> None:
+    """A FLUX 3 name the Klein prefix does not cover, with no aliases, so only the name prefix
+    arm could claim it. Catches: the FLUX 3 prefix widened to `black-forest-labs/flux-3`, which
+    would hand any later FLUX 3 model (another VAE or latent layout) to TAEF2 instead of
+    refusing it before any weights load."""
+    with pytest.raises(UnsupportedMfluxModelError, match=model_name):
+        resolve_kernel_for_mflux(model_name=model_name, aliases=())
 
 
 def test_a_mirror_of_qwen_image_2_1_is_rejected_not_claimed_by_qwen_image() -> None:
@@ -371,8 +420,9 @@ def test_registry_prefixes_and_aliases_are_disjoint_across_kernels() -> None:
 
 
 # Every key of mflux's AVAILABLE_MODELS on the 0.24 floor -> the kernel that previews it, or
-# None. A key missing from this map (a model mflux added) fails the exhaustive test with its
-# name, so it has to be classified here on purpose rather than claimed or rejected by accident.
+# None. A key missing from this map (a model mflux added) is named in the walk's warning while
+# the resolver refuses it, and fails the walk only if some prefix or alias routes it to a
+# kernel; classify it here on purpose rather than leave it claimed or rejected by accident.
 _EXPECTED_BY_REGISTRY_KEY: dict[str, str | None] = {
     "dev": "taef1",
     "schnell": "taef1",
@@ -447,8 +497,32 @@ def _registry_aliases_as_of(aliases: list[str], installed: tuple[int, int]) -> l
 def _installed_mflux_minor() -> tuple[int, int]:
     from importlib.metadata import version
 
-    major, minor = version("mflux").split(".")[:2]
-    return int(major), int(minor)
+    # The leading digits of the first two release components: "0.25rc1" and "0.25.0" are 0.25.
+    found = re.match(r"(\d+)\.(\d+)", version("mflux"))
+    assert found is not None, version("mflux")
+    return int(found[1]), int(found[2])
+
+
+@pytest.mark.parametrize(
+    ("installed", "minor"),
+    [
+        ("0.25rc1", (0, 25)),
+        ("0.25", (0, 25)),
+        ("0.25.0rc1", (0, 25)),
+        ("0.24.0", (0, 24)),
+        ("1.0.dev3", (1, 0)),
+    ],
+)
+def test_installed_mflux_minor_reads_a_version_with_no_patch_number(
+    monkeypatch: pytest.MonkeyPatch, installed: str, minor: tuple[int, int]
+) -> None:
+    """A pre-release mflux such as "0.25rc1" carries no patch number. Catches: the minor read
+    as `int("25rc1")`, which raises and errors every test that asks for the installed minor."""
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
+
+    assert _installed_mflux_minor() == minor
 
 
 def _expected_registry_keys() -> set[str]:
@@ -487,17 +561,17 @@ def test_the_registry_walk_expects_each_new_key_from_its_mflux_release_on(
     monkeypatch: pytest.MonkeyPatch, installed: str
 ) -> None:
     """The walk compares the installed registry with this map. Every key the tables classify
-    exists on the 0.24 floor, so the walk demands each of them there and on every later release,
-    with the table's kernel. A key mflux adds from 0.25 on gets its release in
-    `_REGISTRY_KEY_INTRODUCED_IN` and is demanded from that release on. Catches: a table key left
-    out of the map, or dated after the floor (the walk on the lock's mflux stops checking a key
-    that release has)."""
+    exists on the 0.24 floor, so the walk demands each of them there and on every later release.
+    A key mflux adds from 0.25 on gets its release in `_REGISTRY_KEY_INTRODUCED_IN` and is
+    demanded from that release on. Catches: a table key left out of the map, or dated after the
+    floor (the walk on the lock's mflux stops checking a key that release has). The kernel each
+    table key expects is not compared with the map here: the map copies it from the tables, so
+    that comparison could not fail. The resolver checks it, in the two parametrized tests over
+    `_MFLUX_NEW_KEYS` above and in the registry walk below."""
     import importlib.metadata
 
     monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
     assert set(_MFLUX_NEW_KEYS) <= _expected_registry_keys()
-    for key, (_, _, kernel) in _MFLUX_NEW_KEYS.items():
-        assert _EXPECTED_BY_REGISTRY_KEY[key] == kernel, key
 
 
 @pytest.mark.parametrize(
