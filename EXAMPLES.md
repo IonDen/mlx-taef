@@ -19,7 +19,7 @@ pays after its first step. SSIM compares the tiny-decoder image against the full
 latent. Captured for mlx-taef v0.7.1-8-g28af6c5 at commit `28af6c5` on 2026-08-09, on CPython 3.13.12. The FLUX.2 Klein
 section was re-captured on 2026-09-17 (mflux 0.19.1, MLX 0.32.2).
 
-Re-checked for v0.8.4: on 2026-10-24 the decoder step was timed again on an Apple M1 Max (32 GB
+Re-checked for v0.8.4 (no result file for this re-check is committed): on 2026-10-24 the decoder step was timed again on an Apple M1 Max (32 GB
 unified memory, macOS 27.0.1, lid closed with an external display attached) with mflux 0.23.0 and
 MLX 0.32.2, using `scripts/bench_decode.py`, which times the decode step only (median of 5 timed
 reps after a warmup). TAEF2 on the FLUX.2 Klein test latent took 32.6 ms, TAEF1 on the FLUX.1 test

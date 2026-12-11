@@ -1,6 +1,6 @@
 # Side-by-side: mlx-taef vs full mflux VAE
 
-Visual showcase of what mlx-taef does on real generations. Every number on this page comes from `scripts/run_showcase.py` and the JSON report at `_artifacts/showcase_report.json`. The images live alongside this file under `_artifacts/showcase/`.
+Visual showcase of what mlx-taef does on real generations. Except for the A/B scores, every number on this page comes from `scripts/run_showcase.py` and the JSON report at `_artifacts/showcase_report.json`. The images live alongside this file under `_artifacts/showcase/`. The A/B scores (the batch-norm check and the FLUX 3 Image Klein row) come from `scripts/ab_taef2_bn_domain.py`, with reports and images under `_artifacts/ab_taef2_bn_domain/`.
 
 ## Test machine
 
@@ -57,6 +57,26 @@ The denoised control checks the decoder on a fully denoised image. Its SSIM 0.94
 TAEF2 is still a 4 MB decoder standing in for a ~340 MB VAE, and it softens fine detail such as specular highlights and micro-texture. If you need final-quality output, use the full VAE: the decode step alone costs about 0.27 s and 2.8 GB, on top of the multi-GB model construction the tiny autoencoder skips entirely.
 
 `scripts/diff_showcase_report.py` locks the floor at `ssim_median - 0.05` (so 0.910 here) to catch regressions.
+
+#### FLUX 3 Image Klein
+
+From v0.10.0, TAEF2 previews FLUX 3 Image Klein too. That model loads the same VAE file as FLUX.2-dev and packs its in-loop latent the same way as FLUX.2 Klein, so TAEF2 decodes it the way it decodes FLUX.2 Klein. One image was generated and its final latent decoded twice, by TAEF2 and by the full FLUX 3 VAE (bf16). Both decodes were saved as lossless PNG and scored. TAEF2 against the full VAE: SSIM 0.885, LPIPS 0.040. With the VAE's batch-norm inverse applied first, as releases before 0.8.2 did: SSIM 0.656, LPIPS 0.235, so the default of no inverse holds for FLUX 3 as well. The same run re-scored the FLUX.2 Klein base 4B test latent from this section at SSIM 0.920, LPIPS 0.059. The 0.920 and 0.058 above come from an earlier run (mflux 0.19.1, MLX 0.32.2, 2026-09-17) whose reference was built from the FLUX.2 Klein model at 4 bits; this run's reference is the bf16 VAE file alone.
+
+This is the PNG-scored protocol, so read 0.885 as its own row. The page has two PNG-scored FLUX.2 rows: 0.920 on the 4-step test latent, which is not fully denoised, and 0.945 on the denoised portrait control. Neither shares this image's step count or model, and the portrait differs in prompt and size too. The webp-scored 0.960 uses a different protocol. It is one image, and no image from the FLUX 3 base model was measured, though it shares the VAE and latent layout.
+
+| FLUX 3 Image Klein | Full FLUX 3 VAE | TAEF2 |
+|---|---|---|
+| 512×512, 16 steps, no guidance, bf16, seed 42 (2026-12-11, M1 Max 32 GB, mflux 0.24.0; latent generated on MLX 0.32.2, decoded and scored on MLX 0.32.5) | ![vanilla, FLUX 3 Image Klein](_artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/flux3_image_klein.vanilla_vae.png) | ![taef2, FLUX 3 Image Klein](_artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/flux3_image_klein.identity.png) |
+
+Caption: FLUX 3 Image Klein, 16 steps, 512×512, prompt "a red apple on a wooden table", seed 42, mflux 0.24.0, Apple M1 Max 32 GB (Darwin 27.2.0), 2026-12-11. The latent was generated on MLX 0.32.2 and decoded and scored on MLX 0.32.5. The scores were run from a development tree with uncommitted changes; `RECIPE.md` lists the files and the script versions. The reports, the latent and the capture and scoring commands are in [`_artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/`](_artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/); the recipe is [`RECIPE.md`](_artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/RECIPE.md).
+
+To repeat the scoring (it needs both VAE files in your Hugging Face cache; RECIPE.md has the download step):
+
+```
+HF_HUB_OFFLINE=1 uv run --all-groups python scripts/ab_taef2_bn_domain.py --reference-quantize bf16 --flux3-reference vae-only --latent _artifacts/ab_taef2_bn_domain/flux3_image_klein_512x512/flux3_image_klein.safetensors --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors --out-dir "$(mktemp -d)/ab"
+```
+
+The 0.27 s and 2.8 GB decode cost above and the 0.910 floor are FLUX.2 Klein figures. This page has no decode timing for FLUX 3 Image Klein, and TAEF2 previews of it are not shown to match FLUX.2 Klein previews in quality.
 
 ### `taef1_vs_vae` — TAEF1 decoder vs Full FLUX.1 VAE
 
@@ -161,7 +181,7 @@ Wall-time on M1 Max: a few minutes for all 6 scenarios with the three latents al
 
 ## Honest-claim discipline
 
-Every number on this page ties to a measurement in the committed JSON at `_artifacts/showcase_report.json`. No hand-waved performance numbers.
+Except for the A/B scores, every number on this page ties to a measurement in the committed JSON at `_artifacts/showcase_report.json`; the A/B scores tie to the reports under `_artifacts/ab_taef2_bn_domain/`. No hand-waved performance numbers.
 
 **A methodology correction:** earlier releases (v0.2.0 through v0.6.1) reported "decode latency" by timing model construction together with the decode call, which put the tiny decoder at ~180–260 ms — mostly construction, not decode. v0.6.2 measures only the decode step: model construction and latent unpacking run outside the clock, and each decode is timed after one untimed warmup call, so the figure is the steady-state per-step cost a live preview actually pays after its first step, with weights resident and the Metal kernels already compiled. Measured that way, all three decoders land at ~30 ms — as expected for same-size, same-architecture decoders — so the "decoder step *in isolation*" language on this page now describes exactly what the clock captures.
 

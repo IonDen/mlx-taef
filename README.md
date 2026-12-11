@@ -15,7 +15,7 @@ You need it if you generate images with mflux, the MLX image-generation tool, an
 - Preview an mflux generation every few steps.
 - Decode in ~30 ms where the model's full decoder (its VAE) takes ~0.3 s ([M1 Max, 512×512; TAEF1 2026-08-09, TAEF2 2026-09-17](https://github.com/IonDen/mlx-taef/blob/main/docs/benchmarks.md)).
 - Decode in a fraction of the full decoder's memory by calling the small decoder directly ([`decode_flux_latent.py`](https://github.com/IonDen/mlx-taef/blob/main/examples/decode_flux_latent.py)), not the preview.
-- Work with FLUX.1, FLUX.2 Klein, Z-Image, Qwen-Image, Krea 2 and Stable Diffusion ([Variants](https://github.com/IonDen/mlx-taef#variants)).
+- Work with FLUX.1, FLUX.2 Klein, FLUX 3 Image Klein, Z-Image, Qwen-Image, Krea 2 and Stable Diffusion ([Variants](https://github.com/IonDen/mlx-taef#variants)).
 
 ```bash
 pip install mlx-taef
@@ -55,7 +55,7 @@ uv add "mlx-taef[mflux]"
 Pin an exact version in a project that needs reproducibility:
 
 ```bash
-pip install "mlx-taef==0.9.2"
+pip install "mlx-taef==0.10.0"
 ```
 
 Verify the install:
@@ -101,7 +101,7 @@ model.generate_image(
 
 What decides whether the picture is right:
 
-- `flux=model` picks the matching decoder from the model's mflux config (the FLUX.1, FLUX.2 Klein, Z-Image, Qwen-Image and Krea 2 families). `variant=` overrides it. A model outside those families raises when the callback is created, before the preview decoder loads, and names the override. Forcing `variant=` on a model outside those families can give a wrong picture with no error.
+- `flux=model` picks the matching decoder from the model's mflux config (the FLUX.1, FLUX.2 Klein, FLUX 3 Image Klein, Z-Image, Qwen-Image and Krea 2 families). `variant=` overrides it. A model outside those families raises when the callback is created, before the preview decoder loads, and names the override. Forcing `variant=` on a model outside those families can give a wrong picture with no error.
 - TAEF2 decodes the latent exactly as mflux hands it to the callback. When you passed `flux=model`, versions before 0.8.2 applied the Flux2 VAE's batch-norm inverse first, and previews came out dark and oversaturated. It is off by default; `auto_bn=True` with `flux=model`, or explicit `bn_mean=` / `bn_var=`, turn it on and log a warning.
 - A model that offers its prediction of the finished image (Krea 2 today) gets that decoded instead of the noisy in-loop latent. `preview_source="latents"` turns this off.
 - If a preview fails, the callback by default logs one warning, stops previewing for that generation, and lets mflux finish the image. Pass `on_error="raise"` to fail fast. The next generation starts previewing again.
@@ -118,14 +118,14 @@ mlx-taef ports madebyollin's TAESD family of tiny autoencoders to MLX, plus a po
 | `TAESD` | 4 | Stable Diffusion 1.x | [madebyollin/taesd](https://huggingface.co/madebyollin/taesd) |
 | `TAESDXL` | 4 | Stable Diffusion XL | [madebyollin/taesdxl](https://huggingface.co/madebyollin/taesdxl) |
 | `TAEF1` | 16 | FLUX.1 | [madebyollin/taef1](https://huggingface.co/madebyollin/taef1) |
-| `TAEF2` | 32 | FLUX.2 Klein | [madebyollin/taef2](https://huggingface.co/madebyollin/taef2) |
+| `TAEF2` | 32 | FLUX.2 Klein, FLUX 3 Image Klein | [madebyollin/taef2](https://huggingface.co/madebyollin/taef2) |
 | `ZImage` | 16 | Z-Image / Z-Image-Turbo (shares the FLUX.1 16-ch latent contract) | reuses [madebyollin/taef1](https://huggingface.co/madebyollin/taef1) |
 | `QwenImage` | 16 | Qwen-Image / Qwen-Image-Edit (Wan 2.1 VAE 16-ch latent) | [ionden/taew2.1](https://huggingface.co/ionden/taew2.1) |
 | `Krea2` | 16 | Krea 2 Turbo (generates on the Qwen-Image stack, shares its Wan 2.1 VAE) | reuses [ionden/taew2.1](https://huggingface.co/ionden/taew2.1) |
 
 ## Status
 
-**v0.9.2 — released on PyPI** (2026-11-15). Setting `LivePreviewCallback.save_to` to a string after the callback is created now works the same as passing it to the constructor. Older releases are in the [release history](https://github.com/IonDen/mlx-taef/blob/main/docs/release-history.md).
+**v0.10.0 — released on PyPI** (2026-12-11). mflux's FLUX 3 Image Klein models now get live previews, decoded by TAEF2. Older releases are in the [release history](https://github.com/IonDen/mlx-taef/blob/main/docs/release-history.md).
 
 ## More
 
