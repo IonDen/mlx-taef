@@ -1,0 +1,294 @@
+{
+  "latent": "flux3_image_klein.safetensors",
+  "latent_sha256": "e29d4c06403e13afc371eb9c74eb6b4c1948479b571405549d76c5cdc1e97ed5",
+  "units": {
+    "vanilla_vae": {
+      "status": "ok",
+      "condition": "vanilla_vae",
+      "latent": "flux3_image_klein.safetensors",
+      "latent_sha256": "e29d4c06403e13afc371eb9c74eb6b4c1948479b571405549d76c5cdc1e97ed5",
+      "height": 512,
+      "width": 512,
+      "reference": {
+        "family": "flux3-image-klein",
+        "quantize": null,
+        "decode_mode": "low_memory",
+        "source": "vae-only",
+        "repo_id": "black-forest-labs/flux-3-image-klein",
+        "file_pattern": "vae/*.safetensors",
+        "revision": "8454017f9ebaada30c998fccd9f67a80c7580f68",
+        "revision_pinned": "8454017f9ebaada30c998fccd9f67a80c7580f68",
+        "vae_files_sha256": {
+          "vae/diffusion_pytorch_model.safetensors": "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5"
+        }
+      },
+      "latent_metadata": {
+        "family": "flux3-image-klein",
+        "guidance": "none",
+        "num_steps": "16",
+        "prompt": "a red apple on a wooden table",
+        "quantize": "bf16",
+        "seed": "42",
+        "variant": "flux3-image-klein",
+        "watchdog_ceiling_bytes": "25769803776"
+      },
+      "environment": {
+        "hardware": {
+          "chip": "Apple M1 Max",
+          "ram_gb": 32,
+          "machine": "arm64",
+          "os": "Darwin 27.2.0",
+          "git_sha": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+          "mlx_taef_version": "v0.9.2-5-g090db6e-dirty",
+          "mlx_taef_distribution_version": "0.9.2",
+          "mlx_teacache_version": "0.18.1",
+          "mflux_version": "0.24.0",
+          "mlx_version": "0.32.5",
+          "python_version": "3.13.12",
+          "taef_decode_dtype": "float32"
+        },
+        "mlx": "0.32.5",
+        "mflux": "0.24.0",
+        "mlx-taef": "0.9.2",
+        "date_utc": "2026-12-11T11:51:23Z",
+        "git_commit": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+        "git_dirty": true,
+        "git_dirty_files": [
+          "scripts/_capture_latent.py",
+          "scripts/ab_taef2_bn_domain.py",
+          "scripts/bench_decode.py",
+          "src/mlx_taef/api.py",
+          "src/mlx_taef/integrations/mflux.py",
+          "src/mlx_taef/kernels/flux.py",
+          "uv.lock"
+        ],
+        "git_dirty_scope": [
+          "src",
+          "scripts",
+          "pyproject.toml",
+          "uv.lock"
+        ]
+      },
+      "image": "flux3_image_klein.vanilla_vae.png",
+      "unit_wall_s": 2.323,
+      "process_peak_memory_gb": 0.596,
+      "installed_cap_gb": 12,
+      "watchdog": {
+        "ceiling_bytes": 30064771072,
+        "cache_limit_bytes": 6442450944,
+        "interval_s": 0.05,
+        "wall_budget_s": 1470.0
+      },
+      "watchdog_observed": {
+        "peak_total_memory_bytes": 2225066388,
+        "peak_cache_memory_bytes": 2055662910,
+        "samples": 40
+      }
+    },
+    "bn_inverse": {
+      "status": "ok",
+      "condition": "bn_inverse",
+      "latent": "flux3_image_klein.safetensors",
+      "latent_sha256": "e29d4c06403e13afc371eb9c74eb6b4c1948479b571405549d76c5cdc1e97ed5",
+      "height": 512,
+      "width": 512,
+      "latent_metadata": {
+        "family": "flux3-image-klein",
+        "guidance": "none",
+        "num_steps": "16",
+        "prompt": "a red apple on a wooden table",
+        "quantize": "bf16",
+        "seed": "42",
+        "variant": "flux3-image-klein",
+        "watchdog_ceiling_bytes": "25769803776"
+      },
+      "environment": {
+        "hardware": {
+          "chip": "Apple M1 Max",
+          "ram_gb": 32,
+          "machine": "arm64",
+          "os": "Darwin 27.2.0",
+          "git_sha": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+          "mlx_taef_version": "v0.9.2-5-g090db6e-dirty",
+          "mlx_taef_distribution_version": "0.9.2",
+          "mlx_teacache_version": "0.18.1",
+          "mflux_version": "0.24.0",
+          "mlx_version": "0.32.5",
+          "python_version": "3.13.12",
+          "taef_decode_dtype": "float32"
+        },
+        "mlx": "0.32.5",
+        "mflux": "0.24.0",
+        "mlx-taef": "0.9.2",
+        "date_utc": "2026-12-11T11:51:23Z",
+        "git_commit": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+        "git_dirty": true,
+        "git_dirty_files": [
+          "scripts/_capture_latent.py",
+          "scripts/ab_taef2_bn_domain.py",
+          "scripts/bench_decode.py",
+          "src/mlx_taef/api.py",
+          "src/mlx_taef/integrations/mflux.py",
+          "src/mlx_taef/kernels/flux.py",
+          "uv.lock"
+        ],
+        "git_dirty_scope": [
+          "src",
+          "scripts",
+          "pyproject.toml",
+          "uv.lock"
+        ]
+      },
+      "image": "flux3_image_klein.bn_inverse.png",
+      "unit_wall_s": 0.413,
+      "process_peak_memory_gb": 0.582,
+      "installed_cap_gb": 2,
+      "watchdog": {
+        "ceiling_bytes": 30064771072,
+        "cache_limit_bytes": 2147483648,
+        "interval_s": 0.05,
+        "wall_budget_s": 270.0
+      },
+      "watchdog_observed": {
+        "peak_total_memory_bytes": 629006190,
+        "peak_cache_memory_bytes": 350750746,
+        "samples": 5
+      }
+    },
+    "identity": {
+      "status": "ok",
+      "condition": "identity",
+      "latent": "flux3_image_klein.safetensors",
+      "latent_sha256": "e29d4c06403e13afc371eb9c74eb6b4c1948479b571405549d76c5cdc1e97ed5",
+      "height": 512,
+      "width": 512,
+      "latent_metadata": {
+        "family": "flux3-image-klein",
+        "guidance": "none",
+        "num_steps": "16",
+        "prompt": "a red apple on a wooden table",
+        "quantize": "bf16",
+        "seed": "42",
+        "variant": "flux3-image-klein",
+        "watchdog_ceiling_bytes": "25769803776"
+      },
+      "environment": {
+        "hardware": {
+          "chip": "Apple M1 Max",
+          "ram_gb": 32,
+          "machine": "arm64",
+          "os": "Darwin 27.2.0",
+          "git_sha": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+          "mlx_taef_version": "v0.9.2-5-g090db6e-dirty",
+          "mlx_taef_distribution_version": "0.9.2",
+          "mlx_teacache_version": "0.18.1",
+          "mflux_version": "0.24.0",
+          "mlx_version": "0.32.5",
+          "python_version": "3.13.12",
+          "taef_decode_dtype": "float32"
+        },
+        "mlx": "0.32.5",
+        "mflux": "0.24.0",
+        "mlx-taef": "0.9.2",
+        "date_utc": "2026-12-11T11:51:24Z",
+        "git_commit": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+        "git_dirty": true,
+        "git_dirty_files": [
+          "scripts/_capture_latent.py",
+          "scripts/ab_taef2_bn_domain.py",
+          "scripts/bench_decode.py",
+          "src/mlx_taef/api.py",
+          "src/mlx_taef/integrations/mflux.py",
+          "src/mlx_taef/kernels/flux.py",
+          "uv.lock"
+        ],
+        "git_dirty_scope": [
+          "src",
+          "scripts",
+          "pyproject.toml",
+          "uv.lock"
+        ]
+      },
+      "image": "flux3_image_klein.identity.png",
+      "unit_wall_s": 0.397,
+      "process_peak_memory_gb": 0.582,
+      "installed_cap_gb": 2,
+      "watchdog": {
+        "ceiling_bytes": 30064771072,
+        "cache_limit_bytes": 2147483648,
+        "interval_s": 0.05,
+        "wall_budget_s": 270.0
+      },
+      "watchdog_observed": {
+        "peak_total_memory_bytes": 628480108,
+        "peak_cache_memory_bytes": 417334040,
+        "samples": 5
+      }
+    }
+  },
+  "rerun": {},
+  "scores": {
+    "bn_inverse": {
+      "ssim": 0.6563596725463867,
+      "lpips": 0.2354106605052948,
+      "mae_255": 20.384,
+      "mean_rgb_shift_255": [
+        5.285,
+        -5.045,
+        -13.119
+      ]
+    },
+    "identity": {
+      "ssim": 0.8847107887268066,
+      "lpips": 0.03967447578907013,
+      "mae_255": 3.684,
+      "mean_rgb_shift_255": [
+        -1.234,
+        -0.078,
+        0.98
+      ]
+    }
+  },
+  "lpips_note": null,
+  "verdict": {
+    "winner": "identity",
+    "reason": "identity leads on SSIM and LPIPS (SSIM gap 0.2284)"
+  },
+  "environment": {
+    "hardware": {
+      "chip": "Apple M1 Max",
+      "ram_gb": 32,
+      "machine": "arm64",
+      "os": "Darwin 27.2.0",
+      "git_sha": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+      "mlx_taef_version": "v0.9.2-5-g090db6e-dirty",
+      "mlx_taef_distribution_version": "0.9.2",
+      "mlx_teacache_version": "0.18.1",
+      "mflux_version": "0.24.0",
+      "mlx_version": "0.32.5",
+      "python_version": "3.13.12",
+      "taef_decode_dtype": "float32"
+    },
+    "mlx": "0.32.5",
+    "mflux": "0.24.0",
+    "mlx-taef": "0.9.2",
+    "date_utc": "2026-12-11T11:51:26Z",
+    "git_commit": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+    "git_dirty": true,
+    "git_dirty_files": [
+      "scripts/_capture_latent.py",
+      "scripts/ab_taef2_bn_domain.py",
+      "scripts/bench_decode.py",
+      "src/mlx_taef/api.py",
+      "src/mlx_taef/integrations/mflux.py",
+      "src/mlx_taef/kernels/flux.py",
+      "uv.lock"
+    ],
+    "git_dirty_scope": [
+      "src",
+      "scripts",
+      "pyproject.toml",
+      "uv.lock"
+    ]
+  }
+}

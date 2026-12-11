@@ -1,0 +1,62 @@
+{
+  "status": "ok",
+  "condition": "bn_inverse",
+  "latent": "flux3_image_klein.safetensors",
+  "latent_sha256": "e29d4c06403e13afc371eb9c74eb6b4c1948479b571405549d76c5cdc1e97ed5",
+  "height": 512,
+  "width": 512,
+  "latent_metadata": {
+    "family": "flux3-image-klein",
+    "guidance": "none",
+    "num_steps": "16",
+    "prompt": "a red apple on a wooden table",
+    "quantize": "bf16",
+    "seed": "42",
+    "variant": "flux3-image-klein",
+    "watchdog_ceiling_bytes": "25769803776"
+  },
+  "environment": {
+    "hardware": {
+      "chip": "Apple M1 Max",
+      "ram_gb": 32,
+      "machine": "arm64",
+      "os": "Darwin 27.2.0",
+      "git_sha": "a85817b166868983b5b2e8637780f755fe88e680",
+      "mlx_taef_version": "v0.9.2-3-ga85817b",
+      "mlx_taef_distribution_version": "0.9.2",
+      "mlx_teacache_version": "0.14.0",
+      "mflux_version": "0.24.0",
+      "mlx_version": "0.32.2",
+      "python_version": "3.13.12",
+      "taef_decode_dtype": "float32"
+    },
+    "mlx": "0.32.2",
+    "mflux": "0.24.0",
+    "mlx-taef": "0.9.2",
+    "date_utc": "2026-12-11T08:12:07Z",
+    "git_commit": "a85817b166868983b5b2e8637780f755fe88e680",
+    "git_dirty": false,
+    "git_dirty_files": [],
+    "git_dirty_scope": [
+      "src",
+      "scripts",
+      "pyproject.toml",
+      "uv.lock"
+    ]
+  },
+  "image": "flux3_image_klein.bn_inverse.png",
+  "unit_wall_s": 0.278,
+  "process_peak_memory_gb": 0.553,
+  "installed_cap_gb": 2,
+  "watchdog": {
+    "ceiling_bytes": 30064771072,
+    "cache_limit_bytes": 2147483648,
+    "interval_s": 0.05,
+    "wall_budget_s": 270.0
+  },
+  "watchdog_observed": {
+    "peak_total_memory_bytes": 629792366,
+    "peak_cache_memory_bytes": 623118118,
+    "samples": 4
+  }
+}

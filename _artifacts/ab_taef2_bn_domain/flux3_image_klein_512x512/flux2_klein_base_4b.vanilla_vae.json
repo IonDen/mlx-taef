@@ -1,0 +1,74 @@
+{
+  "status": "ok",
+  "condition": "vanilla_vae",
+  "latent": "flux2_klein_base_4b.safetensors",
+  "latent_sha256": "936ea693fdd0744afc929193b9748b1aebb609287da1a1fbdb47b7c737d2908a",
+  "height": 512,
+  "width": 512,
+  "reference": {
+    "family": "flux2-klein",
+    "quantize": null,
+    "decode_mode": "low_memory",
+    "source": "vae-only",
+    "repo_id": "black-forest-labs/FLUX.2-klein-4B",
+    "file_pattern": "vae/*.safetensors",
+    "revision": "e7b7dc27f91deacad38e78976d1f2b499d76a294",
+    "revision_pinned": "e7b7dc27f91deacad38e78976d1f2b499d76a294",
+    "vae_files_sha256": {
+      "vae/diffusion_pytorch_model.safetensors": "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04"
+    }
+  },
+  "latent_metadata": {},
+  "environment": {
+    "hardware": {
+      "chip": "Apple M1 Max",
+      "ram_gb": 32,
+      "machine": "arm64",
+      "os": "Darwin 27.2.0",
+      "git_sha": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+      "mlx_taef_version": "v0.9.2-5-g090db6e-dirty",
+      "mlx_taef_distribution_version": "0.9.2",
+      "mlx_teacache_version": "0.18.1",
+      "mflux_version": "0.24.0",
+      "mlx_version": "0.32.5",
+      "python_version": "3.13.12",
+      "taef_decode_dtype": "float32"
+    },
+    "mlx": "0.32.5",
+    "mflux": "0.24.0",
+    "mlx-taef": "0.9.2",
+    "date_utc": "2026-12-11T11:51:28Z",
+    "git_commit": "090db6e47a84e28a26e33e44c5ffcfbc1a15754b",
+    "git_dirty": true,
+    "git_dirty_files": [
+      "scripts/_capture_latent.py",
+      "scripts/ab_taef2_bn_domain.py",
+      "scripts/bench_decode.py",
+      "src/mlx_taef/api.py",
+      "src/mlx_taef/integrations/mflux.py",
+      "src/mlx_taef/kernels/flux.py",
+      "uv.lock"
+    ],
+    "git_dirty_scope": [
+      "src",
+      "scripts",
+      "pyproject.toml",
+      "uv.lock"
+    ]
+  },
+  "image": "flux2_klein_base_4b.vanilla_vae.png",
+  "unit_wall_s": 1.699,
+  "process_peak_memory_gb": 0.595,
+  "installed_cap_gb": 12,
+  "watchdog": {
+    "ceiling_bytes": 30064771072,
+    "cache_limit_bytes": 6442450944,
+    "interval_s": 0.05,
+    "wall_budget_s": 1470.0
+  },
+  "watchdog_observed": {
+    "peak_total_memory_bytes": 1942390152,
+    "peak_cache_memory_bytes": 1773248818,
+    "samples": 29
+  }
+}

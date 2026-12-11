@@ -432,24 +432,267 @@ def _prep_full_vae_flux1(latent: Any, height: int, width: int) -> Callable[[], A
     return lambda: _decoded_to_uint8_nhwc(flux.vae.decode(unpacked))
 
 
-def _prep_full_vae_flux2(latent: Any, height: int, width: int) -> Callable[[], Any]:
-    """Construct full FLUX.2 Klein VAE + unpack (UN-timed); thunk decodes → NHWC uint8."""
-    import mlx.core as mx
-    from mflux.models.common.config.model_config import ModelConfig
-    from mflux.models.flux2.variants.txt2img.flux2_klein import Flux2Klein
+class _ReferenceThunk:
+    """A full-VAE decode thunk that also says how its reference was built.
 
-    flux = Flux2Klein(quantize=4, model_config=ModelConfig.flux2_klein_base_4b())
+    `reference_info` holds `family`, `quantize` (int bits, or None for bf16), `decode_mode`
+    (the model's `vae.decode_mode`, or None when the VAE has no such attribute) and `source`:
+    `full-model` when a whole mflux model was built, `vae-only` (with `repo_id`,
+    `file_pattern`, the snapshot `revision` mflux resolved, mflux's `revision_pinned` and
+    `vae_files_sha256`, the streamed sha256 of each VAE file loaded) when only the VAE file was
+    loaded.
+    """
+
+    def __init__(self, decode: Callable[[], Any], reference_info: dict[str, Any]) -> None:
+        self._decode = decode
+        self.reference_info = reference_info
+
+    def __call__(self) -> Any:
+        return self._decode()
+
+
+def _reference_info(
+    vae: Any, *, family: str, quantize: int | None, source: str = "full-model"
+) -> dict[str, Any]:
+    return {
+        "family": family,
+        "quantize": quantize,
+        "decode_mode": getattr(vae, "decode_mode", None),
+        "source": source,
+    }
+
+
+# The bf16 FLUX.2 Klein reference reads the VAE file alone. FLUX.2-klein-4B and
+# FLUX.2-klein-base-4B ship the same `vae/diffusion_pytorch_model.safetensors`: both Hub
+# listings give it sha256 ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04
+# (read 2026-11-23), so the base-4B fixture decodes with klein-4B's file. The reference records
+# the sha256 of the file it loaded, so a run shows whether that still holds. The pattern names
+# the safetensors, not the whole vae/ folder, the way mflux's own VAE-only load does
+# (mflux/models/lens/variants/txt2img/lens_image.py, `LensImage.__init__`, mflux 0.24.0).
+_FLUX2_VAE_REPO = "black-forest-labs/FLUX.2-klein-4B"
+_FLUX2_VAE_FILE_PATTERN = "vae/*.safetensors"
+
+
+def _load_flux2_vae_only() -> tuple[Any, dict[str, Any]]:
+    """Build a bf16 Flux2VAE from the Klein 4B VAE file alone, as mflux's Lens does.
+
+    No transformer, no text encoder, and the low-memory strip decode `Flux2Klein` also sets.
+    The folder is resolved once, the way `WeightLoader.load_single` does (mflux pins the
+    revision), then loaded from and hashed, so the facts returned describe the bytes loaded:
+    the snapshot revision, mflux's pin and each VAE file's sha256.
+    """
+    import mlx.core as mx
+    from mflux.models.common.resolution.model_revisions import ModelRevisions
+    from mflux.models.common.resolution.path_resolution import PathResolution
+    from mflux.models.common.vae.block_decoder import VAEBlockDecoder
+    from mflux.models.common.weights.loading.weight_applier import WeightApplier
+    from mflux.models.common.weights.loading.weight_loader import WeightLoader
+    from mflux.models.flux2.model.flux2_vae import vae as flux2_vae_module
+    from mflux.models.flux2.weights.flux2_weight_definition import Flux2KleinWeightDefinition
+
+    vae_component = next(c for c in Flux2KleinWeightDefinition.get_components() if c.name == "vae")
+    from scripts.compare_vae_values import sha256_file
+
+    root = PathResolution.resolve(path=_FLUX2_VAE_REPO, patterns=[_FLUX2_VAE_FILE_PATTERN])
+    if root is None:
+        raise ValueError(f"resolved nothing for the VAE of {_FLUX2_VAE_REPO!r}")
+    vae_weights = WeightLoader.load_single_local(component=vae_component, root_path=root)
+    vae = flux2_vae_module.Flux2VAE()
+    vae.decode_mode = VAEBlockDecoder.LOW_MEMORY
+    WeightApplier.apply_and_quantize_single(vae_weights, vae, vae_component, None)
+    mx.eval(vae.parameters())
+    # The files mflux's loader reads from vae/ (`WeightLoader._load_mlx_native`, mflux 0.24.0):
+    # every *.safetensors there except macOS `._` sidecars.
+    vae_files = sorted(
+        f
+        for f in (root / vae_component.hf_subdir).glob("*.safetensors")
+        if not f.name.startswith("._")
+    )
+    facts = {
+        "revision": root.name if root.parent.name == "snapshots" else None,
+        "revision_pinned": ModelRevisions.get(_FLUX2_VAE_REPO),
+        "vae_files_sha256": {f.relative_to(root).as_posix(): sha256_file(f) for f in vae_files},
+    }
+    return vae, facts
+
+
+def _prep_full_vae_flux2(
+    latent: Any, height: int, width: int, *, quantize: int | None = 4
+) -> _ReferenceThunk:
+    """Construct full FLUX.2 Klein VAE + unpack (UN-timed); thunk decodes → NHWC uint8.
+
+    `quantize` is the reference's weight precision. None (bf16) loads only the VAE file of
+    `black-forest-labs/FLUX.2-klein-4B`, with no transformer or text encoder download; 4 or 8
+    build `Flux2Klein` at that precision, which also reaches the VAE's attention Linear layers.
+    The default 4 is the precision the committed fixture was scored at.
+    """
+    import mlx.core as mx
+
+    if quantize is None:
+        vae, facts = _load_flux2_vae_only()
+        info = _reference_info(vae, family="flux2-klein", quantize=None, source="vae-only")
+        info["repo_id"] = _FLUX2_VAE_REPO
+        info["file_pattern"] = _FLUX2_VAE_FILE_PATTERN
+        info.update(facts)
+    else:
+        from mflux.models.common.config.model_config import ModelConfig
+        from mflux.models.flux2.variants.txt2img.flux2_klein import Flux2Klein
+
+        flux = Flux2Klein(quantize=quantize, model_config=ModelConfig.flux2_klein_base_4b())
+        vae = flux.vae
+        info = _reference_info(vae, family="flux2-klein", quantize=quantize)
     latent_h = height // 16
     latent_w = width // 16
     packed_nchw = latent.reshape(latent.shape[0], latent_h, latent_w, latent.shape[-1]).transpose(
         0, 3, 1, 2
     )
     mx.eval(packed_nchw)
-    return lambda: _decoded_to_uint8_nhwc(flux.vae.decode_packed_latents(packed_nchw))
+    return _ReferenceThunk(
+        lambda: _decoded_to_uint8_nhwc(vae.decode_packed_latents(packed_nchw)), info
+    )
+
+
+# The latent family a FLUX 3 capture records (scripts/_capture_latent.py) -> the mflux
+# ModelConfig factory of the checkpoint that made it. Exact match only: Base and the distilled
+# checkpoint load different transformers, and a wrong guess would still decode.
+_FLUX3_MODEL_CONFIGS = {
+    "flux3-image-klein": "flux3_image_klein",
+    "flux3-image-klein-base": "flux3_image_klein_base",
+}
+
+
+# The FLUX 3 VAE-only reference reads the `vae/` safetensors of the family's own checkpoint
+# (the ModelConfig's `model_name`), from the local Hugging Face cache at mflux's pinned commit.
+_FLUX3_VAE_FILE_PATTERN = "vae/*.safetensors"
+_FLUX3_SOURCES = ("vae-only", "full-model")
+
+
+def _load_flux3_vae_only(family: str) -> tuple[Any, dict[str, Any]]:
+    """Build a bf16 Flux2VAE from a FLUX 3 Image Klein checkpoint's VAE files alone.
+
+    The same VAE `Flux3Initializer` builds (mflux 0.24.0, flux3_initializer.py
+    `_init_models` / `_apply_weights`): class `Flux2VAE`, the low-memory strip decode, the
+    weight definition's `vae` component for this family, no quantization. No transformer, no
+    text encoder. The pinned snapshot must already hold the VAE files: this never downloads (a
+    missing file raises before mflux's resolver, whose last rule is a Hub download, is asked).
+    Returns the VAE and the facts of the bytes loaded: repo, snapshot revision, mflux's pin,
+    each VAE file's sha256.
+    """
+    import huggingface_hub.constants as hf_constants
+    import mlx.core as mx
+    from mflux.models.common.config.model_config import ModelConfig
+    from mflux.models.common.resolution.model_revisions import ModelRevisions
+    from mflux.models.common.resolution.path_resolution import PathResolution
+    from mflux.models.common.vae.block_decoder import VAEBlockDecoder
+    from mflux.models.common.weights.loading.weight_applier import WeightApplier
+    from mflux.models.common.weights.loading.weight_loader import WeightLoader
+    from mflux.models.flux2.model.flux2_vae import vae as flux2_vae_module
+    from mflux.models.flux3.flux3_initializer import Flux3Initializer
+
+    from scripts.compare_vae_values import sha256_file
+
+    config_name = _FLUX3_MODEL_CONFIGS.get(family)
+    if config_name is None:
+        raise TaefError(
+            f"unknown FLUX 3 latent family {family!r}; expected one of {sorted(_FLUX3_MODEL_CONFIGS)}"
+        )
+    model_config = getattr(ModelConfig, config_name)()
+    repo_id = model_config.model_name
+    definition = Flux3Initializer.weight_definition(model_config)
+    vae_component = next(c for c in definition.get_components() if c.name == "vae")
+    pinned = ModelRevisions.get(repo_id)
+    if pinned is None:
+        raise TaefError(f"mflux pins no revision for {repo_id!r}; no VAE-only reference")
+    snapshot = (
+        Path(hf_constants.HF_HUB_CACHE)
+        / f"models--{repo_id.replace('/', '--')}"
+        / "snapshots"
+        / pinned
+    )
+    if not any(f.is_file() for f in snapshot.glob(_FLUX3_VAE_FILE_PATTERN)):
+        raise TaefError(
+            f"the VAE of {repo_id!r} at mflux's pinned revision {pinned} is not in the local "
+            f"Hugging Face cache ({snapshot / vae_component.hf_subdir}); the VAE-only reference "
+            "never downloads: fetch it first"
+        )
+    root = PathResolution.resolve(path=repo_id, patterns=[_FLUX3_VAE_FILE_PATTERN])
+    if root is None:
+        raise TaefError(f"resolved nothing for the VAE of {repo_id!r}")
+    vae_weights = WeightLoader.load_single_local(component=vae_component, root_path=root)
+    vae = flux2_vae_module.Flux2VAE()
+    vae.decode_mode = VAEBlockDecoder.LOW_MEMORY
+    WeightApplier.apply_and_quantize_single(vae_weights, vae, vae_component, None)
+    mx.eval(vae.parameters())
+    vae_files = sorted(
+        f
+        for f in (root / vae_component.hf_subdir).glob("*.safetensors")
+        if not f.name.startswith("._")
+    )
+    facts = {
+        "repo_id": repo_id,
+        "file_pattern": _FLUX3_VAE_FILE_PATTERN,
+        "revision": root.name if root.parent.name == "snapshots" else None,
+        "revision_pinned": pinned,
+        "vae_files_sha256": {f.relative_to(root).as_posix(): sha256_file(f) for f in vae_files},
+    }
+    return vae, facts
+
+
+def _prep_full_vae_flux3(
+    latent: Any,
+    height: int,
+    width: int,
+    *,
+    family: str,
+    quantize: int | None,
+    source: str = "full-model",
+) -> _ReferenceThunk:
+    """Construct the full FLUX 3 Image Klein VAE + unpack (UN-timed); thunk decodes → NHWC uint8.
+
+    `source="full-model"` builds `Flux3Klein` with the family's own ModelConfig at the capture's
+    weight precision (`quantize` also reaches the VAE's attention Linear layers).
+    `source="vae-only"` builds the same bf16 VAE from the checkpoint's `vae/` files alone
+    (`_load_flux3_vae_only`); a quantized reference is refused there. Both unpack the tokens
+    with mflux's `Flux3LatentCreator.unpack_latents` and decode with `vae.decode_packed_latents`,
+    the path mflux's own `decode_tokens` takes (flux3_latent_creator.py:61-66).
+    """
+    import mlx.core as mx
+    from mflux.models.flux3.latent_creator.flux3_latent_creator import Flux3LatentCreator
+
+    if source not in _FLUX3_SOURCES:
+        raise TaefError(
+            f"unknown FLUX 3 reference source {source!r}; expected one of {_FLUX3_SOURCES}"
+        )
+    config_name = _FLUX3_MODEL_CONFIGS.get(family)
+    if config_name is None:
+        raise TaefError(
+            f"unknown FLUX 3 latent family {family!r}; expected one of {sorted(_FLUX3_MODEL_CONFIGS)}"
+        )
+    if source == "vae-only":
+        if quantize is not None:
+            raise TaefError(
+                f"a vae-only FLUX 3 reference is bf16 only, not {quantize} bits; "
+                "use the full-model reference for a quantized capture"
+            )
+        vae, facts = _load_flux3_vae_only(family)
+        info = _reference_info(vae, family=family, quantize=None, source="vae-only")
+        info.update(facts)
+    else:
+        from mflux.models.common.config.model_config import ModelConfig
+        from mflux.models.flux3.variants.txt2img.flux3_klein import Flux3Klein
+
+        flux = Flux3Klein(quantize=quantize, model_config=getattr(ModelConfig, config_name)())
+        vae = flux.vae
+        info = _reference_info(vae, family=family, quantize=quantize)
+    unpacked = Flux3LatentCreator.unpack_latents(latent, height, width)
+    mx.eval(unpacked)
+    return _ReferenceThunk(
+        lambda: _decoded_to_uint8_nhwc(vae.decode_packed_latents(unpacked)), info
+    )
 
 
 def _decoded_to_uint8_nhwc(decoded: Any) -> Any:
-    """Mirror mflux ImageUtil._denormalize + transpose + 255x scale + cast."""
+    """Denormalize [-1, 1] to [0, 1], transpose to NHWC, scale by 255, cast to uint8."""
     import mlx.core as mx
 
     # decoded may be (B, 3, 1, H, W) for flux1 or (B, 3, H, W) for flux2.
@@ -457,6 +700,7 @@ def _decoded_to_uint8_nhwc(decoded: Any) -> Any:
         decoded = mx.squeeze(decoded, axis=2)
     normalized = mx.clip(decoded / 2.0 + 0.5, 0.0, 1.0)
     nhwc = mx.transpose(normalized, (0, 2, 3, 1))
+    # Truncating cast, as TAEF's decode_image does and every published record was made with.
     return (nhwc * 255.0).astype(mx.uint8)
 
 

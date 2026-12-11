@@ -1,26 +1,56 @@
 """A/B: which latent domain does TAEF2 expect — batch-norm inverse applied, or not?
 
-mflux hands the live-preview callback the *normalized* FLUX.2 latent. The full Flux2VAE applies
-the batch-norm inverse (`latent * sqrt(var + eps) + mean`) before decoding. This script decodes one
-captured latent three ways and scores the two TAEF2 readings against the full VAE:
+mflux hands the live-preview callback the *normalized* FLUX.2 Klein or FLUX 3 Image Klein latent
+(both pack it the same way). The full Flux2VAE applies the batch-norm inverse
+(`latent * sqrt(var + eps) + mean`) before decoding. This script decodes each captured latent
+three ways and scores the two TAEF2 readings against the full VAE:
 
-- `vanilla_vae`  — mflux's full Flux2VAE (the reference image).
-- `bn_inverse`   — TAEF2 on the denormalized latent (the library default up to v0.8.1).
-- `identity`     — TAEF2 on the normalized latent as-is (the default since v0.8.2).
+- `vanilla_vae`  — mflux's full VAE (the reference image).
+- `bn_inverse`   — TAEF2 on the denormalized latent (`auto_bn=True`; the default up to v0.8.1).
+- `identity`     — TAEF2 on the normalized latent as-is (no `auto_bn`; the default since v0.8.2).
 
-Every unit writes its PNG and result JSON the moment it finishes, and a re-run skips units whose
-result is already `ok`. Images are PNG so no codec sits between the decoders and the scores.
+The reference follows the `family` the capture wrote into the latent file: a FLUX 3 family uses
+that checkpoint's VAE; a file whose header metadata is empty (the committed FLUX.2 Klein fixture)
+or names `flux2-klein` keeps the FLUX.2 Klein base 4B reference; metadata without a family is
+refused. `--reference-quantize {4,8,bf16}` sets the reference's weight precision (default: 4 bits
+for FLUX.2 Klein, the capture's own precision for FLUX 3), and the reference unit records the
+family, precision, VAE decode mode and source it actually ran with. A bf16 reference loads only
+the VAE files and records `source: vae-only`: for FLUX.2 Klein the file in
+`black-forest-labs/FLUX.2-klein-4B` (`vae/*.safetensors`, the same file the base 4B checkpoint
+ships), for FLUX 3 the checkpoint's own `vae/*` files. A quantized reference builds the whole
+mflux model (`Flux3Klein` with the checkpoint's config for FLUX 3) and records
+`source: full-model`; `--flux3-reference full-model` builds the whole FLUX 3 model at bf16 too.
 
-One model per subprocess; results are keyed on the latent's sha256, so pointing the script at a
-different latent never re-scores another latent's images.
+Every unit writes its PNG and result JSON the moment it finishes. A re-run reuses a unit only
+when its result is `ok` for this latent and was measured by the same git commit, mflux and MLX,
+and reuses the reference unit only when its recorded precision and source are the ones this
+run's flags resolve to; the report's `rerun` names every unit decoded again and why. Images are PNG so no codec sits
+between the decoders and the scores. Every result JSON carries the evidence record: MLX, mflux
+and mlx-taef versions, hardware, UTC date, git commit, and the dirty flag with the dirty files.
 
-Wall clock (M1 Max, warm HF cache): a few seconds per unit (mflux materializes only the VAE), plus
-~20 s of scoring. LPIPS needs the `fixtures` dependency group; a missing or failing scorer is
+One model per (latent, condition) subprocess; results are keyed on the latent's sha256, so
+pointing the script at a different latent never re-scores another latent's images. Several
+`--latent` files are measured in turn, each scored and published on its own; a latent stops at
+its first failed unit, the next latent still runs, and the exit code is nonzero if any failed.
+
+Wall clock (M1 Max, warm HF cache), FLUX.2 Klein at 4 bits: a few seconds per unit (mflux
+materializes only the VAE), plus ~20 s of scoring. With bf16 references built from the VAE files
+alone (2026-12-11, MLX 0.32.5, mflux 0.24.0), the FLUX.2 Klein reference unit took 1.7 s. For one
+FLUX 3 Image Klein latent the reference unit took 2.3 s and peaked at about 2 GiB of MLX memory
+(active plus cache), and each TAEF2 unit took about 0.4 s. That whole run, both latents scored,
+took about 10 s. LPIPS needs the `fixtures` dependency group; a missing or failing scorer is
 recorded in `lpips_note` and the verdict falls back to SSIM.
 
 Usage:
     uv run python scripts/ab_taef2_bn_domain.py --out-dir _artifacts/ab_taef2_bn_domain
         --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors
+    uv run python scripts/ab_taef2_bn_domain.py --out-dir _artifacts/ab_taef2_bn_domain
+        --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors
+        --latent _artifacts/flux3/flux3_image_klein.safetensors
+    # bf16 FLUX.2 Klein reference: needs only the FLUX.2-klein-4B VAE file
+    uv run python scripts/ab_taef2_bn_domain.py --out-dir _artifacts/ab_taef2_bn_domain
+        --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors
+        --reference-quantize bf16
 """
 
 import argparse
@@ -28,6 +58,8 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -86,22 +118,147 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _pending_units(out_dir: Path, latent_stem: str, *, latent_sha256: str) -> list[str]:
-    """Conditions still to run: no `ok` result with its image yet for this exact latent."""
-    pending: list[str] = []
-    for condition in CONDITIONS:
-        path = _unit_result_path(out_dir, latent_stem, condition)
-        if not path.exists():
-            pending.append(condition)
-            continue
+# A finished unit is reused only when it was measured by the same code: same commit, same mflux,
+# same MLX. Anything else (including a result that predates these fields) is measured again.
+_FRESHNESS_KEYS = ("git_commit", "mflux", "mlx")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ReferenceRequest:
+    """The full-VAE reference a run asks for: the latent plus the two reference flags."""
+
+    latent: Path
+    reference_quantize: str | None
+    flux3_reference: str | None
+
+
+def _requested_reference(request: _ReferenceRequest) -> dict[str, Any]:
+    """The `quantize` and `source` the reference worker records for this request.
+
+    Read from the latent's header and the flags; nothing is built or loaded. `quantize` is the
+    bit width, None for bf16. The same choice `_full_vae_reference` makes: FLUX.2 Klein's source follows its precision
+    (bf16 loads only the VAE file) and ignores `--flux3-reference`; FLUX 3's is the flag, else
+    `vae-only` at bf16 and `full-model` when quantized. A latent the worker would refuse raises
+    the same `TaefError`.
+    """
+    from scripts import bench_decode
+
+    metadata = _latent_metadata(request.latent)
+    name = request.latent.name
+    if not metadata:
+        family = _FLUX2_FAMILY
+    elif "family" not in metadata:
+        raise TaefError(f"{name} has capture metadata but no latent family; no full-VAE reference")
+    else:
+        family = metadata["family"]
+    if family == _FLUX2_FAMILY:
+        default_label = _FLUX2_DEFAULT_REFERENCE_QUANTIZE
+    elif family in bench_decode._FLUX3_MODEL_CONFIGS:
+        default_label = metadata.get("quantize", "bf16")
+    else:
+        raise TaefError(f"no full-VAE reference for latent family {family!r} in {name}")
+    quantize = request.reference_quantize
+    label = quantize if quantize is not None else default_label
+    if label not in _QUANTIZE_LABELS:
+        raise TaefError(f"unknown quantize {label!r} for the reference of {name}")
+    bits = _QUANTIZE_LABELS[label]
+    if family == _FLUX2_FAMILY:
+        source = "vae-only" if bits is None else "full-model"
+    else:
+        source = request.flux3_reference or ("vae-only" if bits is None else "full-model")
+    return {"quantize": bits, "source": source}
+
+
+def _quantize_label(bits: Any) -> str:
+    return "bf16" if bits is None else str(bits)
+
+
+def _reference_change(recorded: dict[str, Any], requested: dict[str, Any]) -> str | None:
+    """Name how the recorded reference differs from the requested one; None when it does not.
+
+    `reference 4 -> bf16` (precision), `reference full-model -> vae-only` (source), or both.
+    bf16 is recorded as `null`, so a missing key is told apart from it.
+    """
+    changes = []
+    if "quantize" not in recorded:
+        changes.append(f"unrecorded -> {_quantize_label(requested['quantize'])}")
+    elif recorded["quantize"] != requested["quantize"]:
+        old, new = _quantize_label(recorded["quantize"]), _quantize_label(requested["quantize"])
+        changes.append(f"{old} -> {new}")
+    if recorded.get("source", "unrecorded") != requested["source"]:
+        changes.append(f"{recorded.get('source', 'unrecorded')} -> {requested['source']}")
+    return "reference " + ", ".join(changes) if changes else None
+
+
+def _rerun_reason(
+    out_dir: Path,
+    latent_stem: str,
+    condition: str,
+    *,
+    latent_sha256: str,
+    current: dict[str, Any],
+    reference: _ReferenceRequest | None = None,
+) -> str | None:
+    """Why `condition` must run (again) in `out_dir`; None when its result can be reused.
+
+    With `reference`, a `vanilla_vae` result that records its reference is reused only when that
+    reference has the precision and source this request resolves to.
+    """
+    path = _unit_result_path(out_dir, latent_stem, condition)
+    if not path.exists():
+        return "no result"
+    try:
+        result = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return "unreadable result"
+    if result.get("status") != "ok":
+        return f"status {result.get('status')!r}"
+    if result.get("latent_sha256") != latent_sha256:
+        return "result is for a different latent"
+    if not _unit_image_path(out_dir, latent_stem, condition).exists():
+        return "image missing"
+    recorded = result.get("environment") or {}
+    stale = [
+        f"{key} {recorded.get(key)} -> {current.get(key)}"
+        for key in _FRESHNESS_KEYS
+        if recorded.get(key) != current.get(key)
+    ]
+    if stale:
+        return "measured with " + ", ".join(stale)
+    if condition == "vanilla_vae" and reference is not None and "reference" in result:
         try:
-            result = json.loads(path.read_text())
-        except json.JSONDecodeError:
-            result = {}
-        measured = result.get("status") == "ok" and result.get("latent_sha256") == latent_sha256
-        if not (measured and _unit_image_path(out_dir, latent_stem, condition).exists()):
-            pending.append(condition)
-    return pending
+            requested = _requested_reference(reference)
+        except TaefError as exc:
+            return f"reference not resolved: {exc}"
+        return _reference_change(result["reference"], requested)
+    return None
+
+
+def _pending_units(
+    out_dir: Path,
+    latent_stem: str,
+    *,
+    latent_sha256: str,
+    current: dict[str, Any],
+    reference: _ReferenceRequest | None = None,
+) -> list[str]:
+    """Conditions still to run: no fresh `ok` result with its image yet for this exact latent.
+
+    With `reference`, a reference unit built at another precision or source is still to run.
+    """
+    return [
+        condition
+        for condition in CONDITIONS
+        if _rerun_reason(
+            out_dir,
+            latent_stem,
+            condition,
+            latent_sha256=latent_sha256,
+            current=current,
+            reference=reference,
+        )
+        is not None
+    ]
 
 
 def _unpack_for(
@@ -146,6 +303,78 @@ def _verdict(scores: dict[str, dict[str, float | None]]) -> dict[str, Any]:
     return {"winner": leader, "reason": f"{leader} leads on {basis} (SSIM gap {abs(gap):.4f})"}
 
 
+def _latent_metadata(path: Path) -> dict[str, str]:
+    """The string metadata in a safetensors file's header; `{}` when it has none.
+
+    Reads only the header (8-byte little-endian length, then JSON), so no tensor is loaded. The
+    committed FLUX.2 Klein fixture's header has `"__metadata__": null`.
+    """
+    with path.open("rb") as handle:
+        size = int.from_bytes(handle.read(8), "little")
+        header = json.loads(handle.read(size))
+    return dict(header.get("__metadata__") or {})
+
+
+# The committed FLUX.2 Klein fixture predates the `family` field; its reference has always been
+# FLUX.2 Klein base 4B at 4 bits (`_prep_full_vae_flux2`'s default).
+_FLUX2_FAMILY = "flux2-klein"
+_FLUX2_DEFAULT_REFERENCE_QUANTIZE = "4"
+_QUANTIZE_LABELS: dict[str, int | None] = {"bf16": None, "8": 8, "4": 4}
+
+
+def _full_vae_reference(
+    path: Path,
+    latent: Any,
+    height: int,
+    width: int,
+    *,
+    reference_quantize: str | None,
+    flux3_reference: str | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Pick the full-VAE reference from the latent file's family; return its thunk and record.
+
+    Header metadata that is null or empty (the committed fixture) or names `flux2-klein` keeps
+    the FLUX.2 Klein reference; a FLUX 3 family builds `Flux3Klein`. Metadata without a family
+    (flux1, krea2, z-image captures) and any unknown family raise before a model is built.
+    Precision: `reference_quantize` when given, else 4 bits for FLUX.2 Klein and the capture's
+    recorded precision (bf16 when it names none) for FLUX 3. The record is the prep's own
+    `reference_info` (family, quantize, decode mode, source), never rebuilt here. A bf16 FLUX.2
+    Klein reference needs only the FLUX.2-klein-4B VAE file. A FLUX 3 reference is built from
+    `flux3_reference` (`vae-only`: the checkpoint's VAE files alone; `full-model`: the whole
+    `Flux3Klein`); unset, it is `vae-only` at bf16 and `full-model` for a quantized reference.
+    The FLUX.2 Klein reference ignores it.
+    """
+    from scripts import bench_decode
+
+    metadata = _latent_metadata(path)
+    if not metadata:
+        family = _FLUX2_FAMILY
+    elif "family" not in metadata:
+        raise TaefError(
+            f"{path.name} has capture metadata but no latent family; no full-VAE reference"
+        )
+    else:
+        family = metadata["family"]
+    if family == _FLUX2_FAMILY:
+        default_label = _FLUX2_DEFAULT_REFERENCE_QUANTIZE
+    elif family in bench_decode._FLUX3_MODEL_CONFIGS:
+        default_label = metadata.get("quantize", "bf16")
+    else:
+        raise TaefError(f"no full-VAE reference for latent family {family!r} in {path.name}")
+    label = reference_quantize if reference_quantize is not None else default_label
+    if label not in _QUANTIZE_LABELS:
+        raise TaefError(f"unknown quantize {label!r} for the reference of {path.name}")
+    bits = _QUANTIZE_LABELS[label]
+    if family == _FLUX2_FAMILY:
+        thunk = bench_decode._prep_full_vae_flux2(latent, height, width, quantize=bits)
+    else:
+        source = flux3_reference or ("vae-only" if bits is None else "full-model")
+        thunk = bench_decode._prep_full_vae_flux3(
+            latent, height, width, family=family, quantize=bits, source=source
+        )
+    return thunk, dict(thunk.reference_info)
+
+
 def _save_png(image_uint8_nhwc: Any, target: Path) -> None:
     import numpy as np
     from PIL import Image
@@ -156,7 +385,6 @@ def _save_png(image_uint8_nhwc: Any, target: Path) -> None:
 
 def _worker_main(args: argparse.Namespace) -> int:
     """Decode one condition in this process; write the PNG and result JSON; exit."""
-    from scripts.bench_decode import _prep_full_vae_flux2
     from scripts.run_showcase import _install_live_watchdog
 
     condition: str = args.worker
@@ -178,13 +406,22 @@ def _worker_main(args: argparse.Namespace) -> int:
         cache_limit_bytes=_cache_limit_bytes(condition),
     )
     started = time.perf_counter()
+    reference: dict[str, Any] | None = None
     try:
         arrays = mx.load(str(args.latent))
         latent = arrays["latent"]
         height = int(arrays["height"].item())
         width = int(arrays["width"].item())
         if condition == "vanilla_vae":
-            image = _prep_full_vae_flux2(latent, height, width)()
+            decode, reference = _full_vae_reference(
+                args.latent,
+                latent,
+                height,
+                width,
+                reference_quantize=args.reference_quantize,
+                flux3_reference=args.flux3_reference,
+            )
+            image = decode()
         else:
             from mlx_taef.api import TAEF2
 
@@ -201,15 +438,22 @@ def _worker_main(args: argparse.Namespace) -> int:
     finally:
         watchdog.stop()
 
+    result: dict[str, Any] = {
+        "status": "ok",
+        "condition": condition,
+        "latent": args.latent.name,
+        "latent_sha256": _sha256(args.latent),
+        "height": height,
+        "width": width,
+    }
+    if reference is not None:
+        result["reference"] = reference
+    result["latent_metadata"] = _latent_metadata(args.latent)
+    result["environment"] = _environment()
     result_path.write_text(
         json.dumps(
             {
-                "status": "ok",
-                "condition": condition,
-                "latent": args.latent.name,
-                "latent_sha256": _sha256(args.latent),
-                "height": height,
-                "width": width,
+                **result,
                 "image": image_path.name,
                 # Whole-unit wall clock and whole-process peak (load + decode + PNG write); the
                 # decode-only figures live in the showcase report.
@@ -275,19 +519,72 @@ def _score(out_dir: Path, stem: str, *, with_lpips: bool) -> dict[str, Any]:
     }
 
 
-def _environment() -> dict[str, Any]:
+def _package_version(pkg: str) -> str | None:
     from importlib.metadata import PackageNotFoundError, version
 
-    from scripts.run_showcase import _build_hardware_metadata
+    try:
+        return version(pkg)
+    except PackageNotFoundError:
+        return None
 
-    def _version_or_none(pkg: str) -> str | None:
-        try:
-            return version(pkg)
-        except PackageNotFoundError:
-            return None
 
-    env: dict[str, Any] = {"hardware": _build_hardware_metadata()}
-    env.update({pkg: _version_or_none(pkg) for pkg in ("mlx", "mflux", "mlx-taef")})
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+_SHOWCASE_RECIPE_KEYS = frozenset({"quantize", "generation_dtype"})
+
+
+def _porcelain_z_paths(status: str) -> list[str]:
+    """Paths in `git status --porcelain -z` output: `XY path` NUL-terminated, unquoted.
+
+    A rename or copy (`R` or `C` in either status column) is followed by one more NUL field, the
+    original path; both paths are listed, the new one first.
+    """
+    fields = status.split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if not entry:
+            continue
+        paths.append(entry[3:])
+        if "R" in entry[:2] or "C" in entry[:2]:
+            paths.append(fields[index])
+            index += 1
+    return paths
+
+
+def _environment() -> dict[str, Any]:
+    """The evidence record every result JSON carries.
+
+    MLX, mflux and mlx-taef versions, hardware, the UTC date, the git commit, and the dirty flag
+    with its file list. Dirty is judged over the source paths run_showcase uses (`git_dirty_scope`):
+    the harnesses rewrite tracked files under `_artifacts/` while they run. Without git the commit
+    and dirty fields are None (unknown), never a clean reading.
+    """
+    from scripts import run_showcase
+
+    # run_showcase's hardware block also states its own generation recipe (`quantize`,
+    # `generation_dtype`); an A/B record's precision is the unit's `reference` alone.
+    hardware = {
+        key: value
+        for key, value in run_showcase._build_hardware_metadata().items()
+        if key not in _SHOWCASE_RECIPE_KEYS
+    }
+    env: dict[str, Any] = {"hardware": hardware}
+    env.update({pkg: _package_version(pkg) for pkg in ("mlx", "mflux", "mlx-taef")})
+    env["date_utc"] = _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    commit = run_showcase._git_stdout("rev-parse", "HEAD")
+    env["git_commit"] = (commit.strip() or None) if commit is not None else None
+    status = run_showcase._git_stdout(
+        "status", "--porcelain", "-z", "--", *run_showcase._SOURCE_PATHS
+    )
+    files = None if status is None else _porcelain_z_paths(status)
+    env["git_dirty"] = None if files is None else bool(files)
+    env["git_dirty_files"] = files
+    env["git_dirty_scope"] = list(run_showcase._SOURCE_PATHS)
     return env
 
 
@@ -295,14 +592,25 @@ def _staging_dir(out_dir: Path, latent_sha256: str) -> Path:
     return out_dir / f".staging-{latent_sha256[:12]}"
 
 
-def _is_published(out_dir: Path, stem: str, latent_sha256: str) -> bool:
-    """True when `out_dir` already holds a complete, scored result for this exact latent."""
+def _is_published(
+    out_dir: Path,
+    stem: str,
+    latent_sha256: str,
+    *,
+    current: dict[str, Any],
+    reference: _ReferenceRequest | None = None,
+) -> bool:
+    """True when `out_dir` holds a complete, scored result for this latent, measured fresh.
+
+    Fresh: every unit was measured by the current git commit, mflux and MLX, and (with
+    `reference`) the reference unit was built at the precision and source this run asks for.
+    """
     try:
         report = json.loads((out_dir / f"{stem}.report.json").read_text())
     except (OSError, json.JSONDecodeError):
         return False
     return report.get("latent_sha256") == latent_sha256 and not _pending_units(
-        out_dir, stem, latent_sha256=latent_sha256
+        out_dir, stem, latent_sha256=latent_sha256, current=current, reference=reference
     )
 
 
@@ -323,63 +631,149 @@ def _publish(staging: Path, out_dir: Path) -> None:
     staging.rmdir()
 
 
-def _recover_into_staging(staging: Path, out_dir: Path, stem: str, latent_sha256: str) -> None:
+def _recover_into_staging(
+    staging: Path,
+    out_dir: Path,
+    stem: str,
+    latent_sha256: str,
+    *,
+    current: dict[str, Any],
+    reference: _ReferenceRequest | None = None,
+) -> dict[str, str]:
     """Copy back what an interrupted publish already moved, so the run resumes without decoding.
 
     A unit whose staged result lost its image had that image published (the worker writes the
-    image first, and publishing moves images first). A unit with nothing staged is taken from
-    `--out-dir` only when its published result is for this exact latent.
+    image first, and publishing moves images first); a staged image that is still there is
+    never replaced. A unit with nothing staged is taken from `--out-dir` only when its
+    published result is for this exact latent and was measured by the current commit, mflux
+    and MLX (and, for the reference, at the precision and source `reference` resolves to).
+    Returns, for every unit still to run that has a prior result, why: the reason from the
+    published result when nothing is staged, else from the staged one. A unit never measured
+    is not listed.
     """
     import shutil
 
-    for condition in _pending_units(staging, stem, latent_sha256=latent_sha256):
+    for condition in _pending_units(
+        staging, stem, latent_sha256=latent_sha256, current=current, reference=reference
+    ):
         staged_result = _unit_result_path(staging, stem, condition)
+        staged_image = _unit_image_path(staging, stem, condition)
         published_image = _unit_image_path(out_dir, stem, condition)
-        if condition not in _pending_units(out_dir, stem, latent_sha256=latent_sha256):
+        if condition not in _pending_units(
+            out_dir, stem, latent_sha256=latent_sha256, current=current, reference=reference
+        ):
             shutil.copy2(_unit_result_path(out_dir, stem, condition), staged_result)
-            shutil.copy2(published_image, _unit_image_path(staging, stem, condition))
-        elif staged_result.exists() and published_image.exists():
+            shutil.copy2(published_image, staged_image)
+        elif staged_result.exists() and published_image.exists() and not staged_image.exists():
             try:
                 staged = json.loads(staged_result.read_text())
             except json.JSONDecodeError:
                 continue
             if staged.get("status") == "ok" and staged.get("latent_sha256") == latent_sha256:
-                shutil.copy2(published_image, _unit_image_path(staging, stem, condition))
+                shutil.copy2(published_image, staged_image)
+    reasons: dict[str, str] = {}
+    for condition in CONDITIONS:
+        staged_reason = _rerun_reason(
+            staging,
+            stem,
+            condition,
+            latent_sha256=latent_sha256,
+            current=current,
+            reference=reference,
+        )
+        if staged_reason is None:
+            continue
+        if staged_reason == "no result":
+            published_reason = _rerun_reason(
+                out_dir,
+                stem,
+                condition,
+                latent_sha256=latent_sha256,
+                current=current,
+                reference=reference,
+            )
+            if published_reason in (None, "no result"):
+                continue
+            staged_reason = published_reason
+        reasons[condition] = staged_reason
+    return reasons
 
 
 def _run_orchestrator(args: argparse.Namespace) -> int:
-    """Run the pending units in a staging directory; publish into `--out-dir` only as a whole.
+    """Measure each `--latent` in turn, each scored and published on its own.
 
-    `--out-dir` may already hold another latent's results under the same file names. Units are
+    A latent stops at its first failed unit, as a single-latent run always did; the next latent
+    still runs (every unit is its own subprocess, so nothing carries over), and the exit code is
+    nonzero when any latent failed.
+    """
+    codes = [
+        _run_latent(
+            latent,
+            args.out_dir,
+            no_lpips=args.no_lpips,
+            reference_quantize=args.reference_quantize,
+            flux3_reference=args.flux3_reference,
+        )
+        for latent in args.latent
+    ]
+    return 1 if any(codes) else 0
+
+
+def _run_latent(
+    latent: Path,
+    out_dir: Path,
+    *,
+    no_lpips: bool,
+    reference_quantize: str | None = None,
+    flux3_reference: str | None = None,
+) -> int:
+    """Run the pending units in a staging directory; publish into `out_dir` only as a whole.
+
+    `out_dir` may already hold another latent's results under the same file names. Units are
     therefore written to `.staging-<sha>` and moved over in one step after every unit succeeded
     and the report was scored, so a failed or interrupted run never leaves an old report next to
-    images decoded from a different latent. A later run resumes from the staged units.
+    images decoded from a different latent. A later run resumes from the staged units, reusing
+    only units measured by the current commit, mflux and MLX, and a reference unit only when it
+    was built at the precision and source this run asks for; the report's `rerun` names every
+    unit this run decoded again and why (a unit measured for the first time is not listed).
     """
-    stem = args.latent.stem
-    latent_sha256 = _sha256(args.latent)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = args.out_dir / f"{stem}.report.json"
-    if _is_published(args.out_dir, stem, latent_sha256):
+    stem = latent.stem
+    latent_sha256 = _sha256(latent)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / f"{stem}.report.json"
+    current = _environment()
+    reference = _ReferenceRequest(
+        latent=latent, reference_quantize=reference_quantize, flux3_reference=flux3_reference
+    )
+    if _is_published(out_dir, stem, latent_sha256, current=current, reference=reference):
         report = json.loads(report_path.read_text())
         print(json.dumps({"scores": report["scores"], "verdict": report["verdict"]}, indent=2))
         print(f"[skip] already measured for this latent: {report_path}", flush=True)
         return 0
 
-    staging = _staging_dir(args.out_dir, latent_sha256)
+    staging = _staging_dir(out_dir, latent_sha256)
     staging.mkdir(exist_ok=True)
-    _recover_into_staging(staging, args.out_dir, stem, latent_sha256)
-    for condition in _pending_units(staging, stem, latent_sha256=latent_sha256):
-        print(f"[run] {condition}", flush=True)
+    rerun = _recover_into_staging(
+        staging, out_dir, stem, latent_sha256, current=current, reference=reference
+    )
+    for condition in _pending_units(
+        staging, stem, latent_sha256=latent_sha256, current=current, reference=reference
+    ):
+        print(f"[run] {condition} ({rerun.get(condition, 'pending')})", flush=True)
         cmd = [
             sys.executable,
             str(Path(__file__).resolve()),
             "--worker",
             condition,
             "--latent",
-            str(args.latent),
+            str(latent),
             "--out-dir",
             str(staging),
         ]
+        if condition == "vanilla_vae" and reference_quantize is not None:
+            cmd += ["--reference-quantize", reference_quantize]
+        if condition == "vanilla_vae" and flux3_reference is not None:
+            cmd += ["--flux3-reference", flux3_reference]
         try:
             proc = subprocess.run(cmd, timeout=_WORKER_TIMEOUT_S[condition], check=False)
             code = proc.returncode
@@ -393,6 +787,7 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
                         "condition": condition,
                         "latent_sha256": latent_sha256,
                         "returncode": code,
+                        "environment": _environment(),
                     }
                 )
             )
@@ -401,16 +796,17 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         print(f"[end] {condition}", flush=True)
 
     report = {
-        "latent": args.latent.name,
+        "latent": latent.name,
         "latent_sha256": latent_sha256,
         "units": {
             c: json.loads(_unit_result_path(staging, stem, c).read_text()) for c in CONDITIONS
         },
-        **_score(staging, stem, with_lpips=not args.no_lpips),
+        "rerun": rerun,
+        **_score(staging, stem, with_lpips=not no_lpips),
         "environment": _environment(),
     }
     (staging / report_path.name).write_text(json.dumps(report, indent=2))
-    _publish(staging, args.out_dir)
+    _publish(staging, out_dir)
     print(json.dumps({"scores": report["scores"], "verdict": report["verdict"]}, indent=2))
     print(f"[report] {report_path}", flush=True)
     return 0
@@ -418,18 +814,54 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
 
 def _build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--latent", type=Path, required=True, help="Captured FLUX.2 latent.")
+    parser.add_argument(
+        "--latent",
+        type=Path,
+        action="append",
+        required=True,
+        help="A captured FLUX.2 Klein or FLUX 3 Image Klein latent; repeat to measure several.",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("_artifacts/ab_taef2_bn_domain"))
     parser.add_argument("--no-lpips", action="store_true", help="Score with SSIM only.")
+    parser.add_argument(
+        "--reference-quantize",
+        choices=sorted(_QUANTIZE_LABELS),
+        default=None,
+        help="Weight precision of the full-VAE reference (it also reaches the VAE's attention "
+        "layers). Default: 4 bits for FLUX.2 Klein, the capture's own precision for FLUX 3. "
+        "bf16 for FLUX.2 Klein needs only the FLUX.2-klein-4B VAE file.",
+    )
+    parser.add_argument(
+        "--flux3-reference",
+        choices=("vae-only", "full-model"),
+        default=None,
+        help="How the FLUX 3 full-VAE reference is built: vae-only reads the checkpoint's VAE "
+        "files alone (bf16 only, from the local cache), full-model builds the whole model. "
+        "Default: vae-only for a bf16 reference, full-model for a quantized one. The FLUX.2 "
+        "Klein reference ignores it.",
+    )
     parser.add_argument("--worker", choices=CONDITIONS, help=argparse.SUPPRESS)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the orchestrator, or one worker when `--worker` is set."""
-    args = _build_argparser().parse_args(argv)
+    parser = _build_argparser()
+    args = parser.parse_args(argv)
     if args.worker:
+        if len(args.latent) != 1:
+            parser.error("a worker decodes exactly one --latent")
+        args.latent = args.latent[0]
         return _worker_main(args)
+    missing = [str(latent) for latent in args.latent if not latent.is_file()]
+    if missing:
+        parser.error(f"--latent file not found: {', '.join(missing)}")
+    # Published files are named `<stem>.<condition>.*`, so two latents with one stem would
+    # overwrite each other's images and report; macOS file systems ignore case by default.
+    stems = [latent.stem.casefold() for latent in args.latent]
+    clashes = sorted({stem for stem in stems if stems.count(stem) > 1})
+    if clashes:
+        parser.error(f"two --latent files share a file stem: {', '.join(clashes)}")
     return _run_orchestrator(args)
 
 
