@@ -43,20 +43,31 @@ jobs:
         run: uvx twine==6.2.0 check --strict dist/*
 
   typecheck:
+    # Two legs: the oldest supported Python, checked as `[tool.mypy] python_version` sets it,
+    # and the newest, checked against its own version, because the lock installs a newer numpy
+    # there whose stubs use syntax the oldest target rejects.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.11"
+            mypy-flags: ""
+          - python: "3.14"
+            mypy-flags: "--python-version 3.14"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Install uv
         run: pip install uv==0.11.2
       - name: Sync
         run: uv sync --frozen --group typecheck
       - name: Mypy
-        run: uv run mypy src/mlx_taef
+        run: uv run mypy ${{ matrix.mypy-flags }} src/mlx_taef
 
   test:
     runs-on: macos-15

@@ -1107,6 +1107,56 @@ def test_mypy_targets_the_lowest_supported_version() -> None:
     assert _pyproject()["tool"]["mypy"]["python_version"] == SUPPORTED_PYTHONS[0]
 
 
+def _typecheck_legs() -> list[tuple[str, str]]:
+    """The typecheck job's matrix `include:` entries as (python, mypy-flags), in file order;
+    a missing `mypy-flags` key reads as ""."""
+    lines = _job_lines("typecheck")
+    assert "include:" in lines, "the typecheck job has no matrix include list"
+    legs: list[tuple[str, str]] = []
+    for line in lines[lines.index("include:") + 1 :]:
+        if line == "steps:":
+            break
+        key, _, value = line.removeprefix("- ").partition(":")
+        value = value.strip().strip("\"'")
+        if line.startswith("- python:"):
+            legs.append((value, ""))
+        elif key == "mypy-flags" and legs:
+            legs[-1] = (legs[-1][0], value)
+    return legs
+
+
+def test_ci_typecheck_runs_on_the_floor_and_the_newest_supported_python() -> None:
+    """The lock resolves a different numpy on the floor than on newer Pythons (2.4 on 3.11,
+    2.5 from 3.12), so mypy runs once on each end. The one-line bug this catches: the job left
+    on a single Python (the floor's or the newest's numpy stubs never checked), or the newest
+    leg left on an older version after SUPPORTED_PYTHONS grows."""
+    assert [python for python, _ in _typecheck_legs()] == [
+        SUPPORTED_PYTHONS[0],
+        SUPPORTED_PYTHONS[-1],
+    ]
+
+
+def test_ci_typecheck_only_the_newest_leg_overrides_the_mypy_target() -> None:
+    """The floor leg checks `src` exactly as `[tool.mypy] python_version` configures it; the
+    newest leg must name its own version, since numpy 2.5's stubs use syntax a 3.11 target
+    rejects. The one-line bug this catches: `--python-version` dropped from the newest leg (the
+    job red on numpy 2.5 stubs), set on the floor leg too (the configured target never checked
+    as configured), or naming a version other than the leg's Python."""
+    assert dict(_typecheck_legs()) == {
+        SUPPORTED_PYTHONS[0]: "",
+        SUPPORTED_PYTHONS[-1]: f"--python-version {SUPPORTED_PYTHONS[-1]}",
+    }
+
+
+def test_ci_typecheck_steps_read_the_matrix_values() -> None:
+    """The one-line bug this catches: a matrix declared but unused, with setup-python still
+    pinned to one version (both legs on the same Python) or the mypy step without the leg's
+    flags (the newest leg checked against the floor's target)."""
+    lines = _job_lines("typecheck")
+    assert "python-version: ${{ matrix.python }}" in lines
+    assert "run: uv run mypy ${{ matrix.mypy-flags }} src/mlx_taef" in lines
+
+
 def test_ruff_targets_the_lowest_supported_version() -> None:
     """Ruff's pyupgrade rules and syntax checks read `target-version`; above the floor they
     would accept syntax the floor cannot parse, below it they keep shims the floor no longer
