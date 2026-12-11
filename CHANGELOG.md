@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-11
+
+### Added
+- Live previews for mflux's FLUX 3 Image Klein models. `LivePreviewCallback(flux=model)` picks the
+  `taef2` decoder for them, and `variant="taef2"` works too. The mflux 0.24.0 names covered are
+  `flux3-image-klein`, `flux3-klein`, `flux3` and `flux-3-image-klein`, and the base model
+  `flux3-image-klein-base`, `flux3-klein-base`, `flux3-base` and `flux-3-image-klein-base`.
+  FLUX 3 Image Klein loads the same VAE file as FLUX.2-dev and packs its in-loop latent the same
+  way as FLUX.2 Klein, so the FLUX.2 unpack and TAEF2 apply.
+  From v0.8.4 through v0.9.2 these models were refused when the callback was created unless
+  `variant="taef2"` was passed.
+- Measured on one image: FLUX 3 Image Klein, 512×512, 16 steps, no guidance (the distilled
+  checkpoint's default), bf16 weights, prompt "a red apple on a wooden table", seed 42. On
+  2026-12-11, on an Apple M1 Max (32 GB, Darwin 27.2.0) with mflux 0.24.0, the latent was generated
+  on MLX 0.32.2. On MLX 0.32.5, TAEF2 and the full FLUX 3 VAE (bf16) decoded its final latent, both
+  saved as lossless PNG, and the scores were taken. TAEF2 scores
+  SSIM 0.885 and LPIPS 0.040 against the full VAE (higher SSIM and lower LPIPS are closer). With the
+  VAE's batch-norm inverse applied first, as releases before 0.8.2 did, it scores SSIM 0.656 and
+  LPIPS 0.235, so the default of no inverse holds for FLUX 3 too. The same run re-scored the
+  FLUX.2 Klein base 4B test latent: SSIM 0.920 and LPIPS 0.059, against 0.920 and 0.058 published
+  from an earlier run (mflux 0.19.1, MLX 0.32.2, 2026-09-17). That run's reference was built from
+  the FLUX.2 Klein model at 4 bits; this run's reference is the bf16 VAE file alone. This is one
+  image, and no image from the FLUX 3 base model was measured, though it shares the VAE and latent
+  layout. The scores were run from a development tree with uncommitted changes; the recipe lists the
+  files. Images and the recipe are in [COMPARISON.md](COMPARISON.md).
+- Scripts in the repository (not the installed package): `scripts/compare_vae_values.py` compares
+  two VAE checkpoint files tensor by tensor after a bf16 cast, from the local cache, on the CPU.
+  `scripts/bench_decode.py` accepts FLUX 3. `scripts/ab_taef2_bn_domain.py` scores several latents
+  in one run, each against its matching full VAE.
+
+### Changed
+- `scripts/_capture_latent.py` captures FLUX 3 Image Klein latents. It refuses a guidance override
+  for the distilled FLUX 3 checkpoint and for Z-Image-Turbo, because both ignore guidance.
+- The development lock moves to MLX 0.32.5. The package's own requirements do not change: `mlx>=0.20`
+  and, for the `mflux` extra, `mflux>=0.24` with no upper bound.
+
 ## [0.9.2] - 2026-11-15
 
 ### Fixed
