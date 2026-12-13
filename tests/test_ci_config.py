@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 _REPO_ROOT = Path(__file__).parent.parent
 _CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -37,9 +38,9 @@ SUPPORTED_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 # when that moves.
 MFLUX_FLOOR_MINOR = "0.24"
 
-# The uv every CI job installs before its frozen sync; the version the lockfile was produced
-# with. Bump it together with the `pip install uv==` lines in ci.yml.
-UV_VERSION = "0.11.2"
+# The uv every workflow installs before its frozen sync. Bump it together with the
+# `pip install uv==` lines in ci.yml and mflux-latest.yml.
+UV_VERSION = "0.13.15"
 
 # The four mflux modules the floor guard must import, so a floor mflux that fails to import
 # turns the job red instead of letting the suite's `pytest.importorskip` skip the mflux tests.
@@ -805,13 +806,13 @@ def test_pillow_pin_reading_flags_every_spelling_that_rejects_13(run_line: str) 
 @pytest.mark.parametrize(
     "run_line",
     [
-        "run: pip install uv==0.11.2",
+        "run: pip install uv==0.13.15",
         'run: uv pip install --no-deps "mflux==0.24.*"',
         "run: uv pip install --upgrade-package mflux mflux",
         'run: uv pip install "Pillow>=13" pillow',
         "run: pip install -r requirements.txt ./dist/pkg.whl",
         'run: echo "Pillow<12 is not installed here"',
-        'run: pip install uv==0.11.2 && echo "pillow==12.*"',
+        'run: pip install uv==0.13.15 && echo "pillow==12.*"',
     ],
 )
 def test_pillow_pin_reading_passes_installs_that_admit_13(run_line: str) -> None:
@@ -820,6 +821,30 @@ def test_pillow_pin_reading_passes_installs_that_admit_13(run_line: str) -> None
     after the command ends at `&&`), or raising on an argument that is not a requirement (a
     file, a path)."""
     assert _pillow_pins_rejecting_13(run_line) == [], run_line
+
+
+def test_uv_version_is_not_affected_by_the_certificate_advisory() -> None:
+    """uv before 0.13.4 trusts a compromised certificate root (GHSA-hq85-5cpj-mr62). The
+    one-line bug this catches: `UV_VERSION` moved back to an affected release."""
+    assert Version(UV_VERSION) >= Version("0.13.4"), (
+        f"uv {UV_VERSION} is affected by GHSA-hq85-5cpj-mr62, fixed in 0.13.4"
+    )
+
+
+def test_every_workflow_installs_the_pinned_uv() -> None:
+    """Reads every file in `.github/workflows/`, so a workflow added later is checked too. The
+    one-line bug this catches: a `pip install` of uv in any workflow, quoted or after a flag,
+    that names another version or none."""
+    workflows = sorted(_CI_WORKFLOW.parent.glob("*.y*ml"))
+    installs = [
+        (workflow.name, argument)
+        for workflow in workflows
+        for argument in _pip_install_arguments(workflow.read_text())
+        if re.match(r"uv(?![\w.-])", argument)
+    ]
+
+    assert {"ci.yml", "mflux-latest.yml"} <= {name for name, _ in installs}, installs
+    assert [pin for pin in installs if pin[1] != f"uv=={UV_VERSION}"] == []
 
 
 def test_ci_mflux_floor_job_runs_on_the_test_jobs_runner() -> None:
@@ -1253,7 +1278,7 @@ def test_mflux_latest_workflow_token_is_read_only() -> None:
 
 def test_mflux_latest_checkout_does_not_persist_the_token_and_uv_is_pinned() -> None:
     """Code from the newest mflux runs in this job; the token must not sit in `.git/config`
-    for it, and uv must be the version the lockfile was made with. The one-line bug this
+    for it, and uv must be the pinned `UV_VERSION`. The one-line bug this
     catches: dropping `persist-credentials: false` from the checkout, or unpinning uv."""
     checkout = _latest_step("actions/checkout@")
     installs = [

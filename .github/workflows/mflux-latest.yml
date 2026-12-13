@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        run: pip install uv==0.11.2
+        run: pip install uv==0.13.15
       - name: Sync (test group only)
         run: uv sync --frozen --group test
       - name: Upgrade mflux alone to the newest release
