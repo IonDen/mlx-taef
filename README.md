@@ -69,7 +69,7 @@ What to know before you install:
 - Python 3.11 or newer, and Apple Silicon (`mlx` itself runs only on Apple Silicon). Python 3.10 users stay on mlx-taef 0.8.4, or move to Python 3.11 or newer.
 - The first `from_pretrained()` call, and creating a `LivePreviewCallback`, download the weights and convert them to MLX. Later calls reuse the cached copy. A failure during that download or conversion is not covered by `on_error`.
 - The base install pulls in no PyTorch. The `mflux` extra does, because mflux depends on it. In this repository, `torch` is used only to generate test fixtures.
-- The `mflux` extra accepts mflux 0.24 and every later release, with no upper bound. A CI job tests the newest mflux every Monday, and mlx-taef is changed only when something breaks. Tested up to mflux 0.24.0.
+- The `mflux` extra accepts mflux 0.24 and every later release, with no upper bound. A CI job tests the newest mflux every Monday, and mlx-taef is changed only when something breaks. Tested up to mflux 0.25.0.
 - Pillow 13 or newer is required wherever mlx-taef needs Pillow; older releases are affected by [GHSA-5x8w-8jj5-q52h](https://github.com/advisories/GHSA-5x8w-8jj5-q52h).
 
 ## Live previews with mflux

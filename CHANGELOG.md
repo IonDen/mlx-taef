@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Deprecated
+- Reading `TAESD_CONFIG`, `TAESDXL_CONFIG`, `TAEF1_CONFIG`, `TAEF2_CONFIG`, `ALL_VARIANTS` or
+  `VARIANTS` from `mlx_taef.variants` now gives a `DeprecationWarning`. The values are unchanged.
+  All six names are removed in 1.0.
+- Use `KERNELS["taesd"]`, `KERNELS["taesdxl"]`, `KERNELS["taef1"]` or `KERNELS["taef2"]` from
+  `mlx_taef.kernels` instead. These are `ModelKernel` objects, so field names differ: for example,
+  `latent_channels` is now `latent.channels`.
+- `KERNELS` also holds `zimage`, `qwen-image` and `krea2`. If you loop over `ALL_VARIANTS` or
+  `VARIANTS`, filter `KERNELS` by name when you move the loop.
+- `make_decoder` and `make_encoder` in `mlx_taef.model`, and `convert_hf_decoder_to_mlx` and
+  `convert_hf_encoder_to_mlx` in `mlx_taef.convert`, still take a `TaesdVariantConfig`. They do not
+  accept a `KERNELS` entry. `TaesdVariantConfig` and `get_memory_cap_hint` are not deprecated and
+  still import from `mlx_taef.variants`. To build a config from one of the four entries above:
+
+  ```python
+  from mlx_taef.kernels import KERNELS
+  from mlx_taef.variants import TaesdVariantConfig
+
+  kernel = KERNELS["taef2"]
+  config = TaesdVariantConfig(
+      name=kernel.name,
+      latent_channels=kernel.latent.channels,
+      arch_variant="flux_2" if kernel.midblock_gn else None,
+      key_format="diffusers" if kernel.source.filename is not None else "upstream",
+      hf_repo=kernel.source.repo,
+      hf_filename=kernel.source.filename,
+      hf_decoder_filename=kernel.source.decoder_filename,
+      hf_encoder_filename=kernel.source.encoder_filename,
+      latent_magnitude=kernel.latent.magnitude,
+      latent_shift=kernel.latent.shift,
+      memory_cap_hint_gb=kernel.memory_cap_hint_gb,
+  )
+  ```
+
+  Copy the `arch_variant` line as written. A wrong value for TAEF2 leaves out part of the decoder
+  without an error.
+- Python hides this warning when the line that reads the name is in an imported module. To see it,
+  run `python -W default::DeprecationWarning your_script.py`. pytest shows it too.
+
+### Tested
+- Offline suite, run on the package code of 0.10.0 with mflux 0.25.0, Pillow 13.0.0 and MLX 0.32.5:
+  1129 passed, 2 skipped.
+- The 2 skipped tests compare tables of mflux model names recorded up to mflux 0.24, and skip on a
+  newer mflux.
+- The offline suite loads no full model, so no image was generated on mflux 0.25.0.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added
