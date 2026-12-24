@@ -215,6 +215,8 @@ minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config"
 testpaths = ["tests"]
 xfail_strict = true
+# A test that reads a deprecated `mlx_taef.variants` constant must say so with `pytest.warns`.
+filterwarnings = ['error:mlx_taef\.variants\.\w+ is deprecated:DeprecationWarning']
 markers = [
   "network: real network I/O (HF downloads); skipped by default, opt in with --run-network",
   "benchmark: perf timing test; skipped by default, opt in with --run-benchmark",

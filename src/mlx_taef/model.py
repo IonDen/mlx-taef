@@ -9,7 +9,7 @@ All public layers accept and return NHWC `mx.array` tensors.
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_taef.variants import TaesdVariantConfig
+from mlx_taef.kernels._types import TaesdVariantConfig
 
 
 class Clamp(nn.Module):  # type: ignore[misc,name-defined]

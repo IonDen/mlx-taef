@@ -3,8 +3,9 @@
 `FULL_VAE_CAP_GB` is used by `scripts/run_showcase.py` and
 `scripts/bench_decode.py` workers when running the full mflux VAE as the
 baseline condition. Per-condition cap policy: TAEF workers use the
-variant `memory_cap_hint_gb` from `mlx_taef.variants`; full-VAE workers
-use this constant.
+variant's `memory_cap_hint_gb`, read with
+`mlx_taef._memory_caps.get_memory_cap_hint`; full-VAE workers use this
+constant.
 """
 
 # Per-flux-variant cap for the full-VAE baseline workers.

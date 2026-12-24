@@ -1,13 +1,15 @@
 import pytest
 
-from mlx_taef.variants import (
-    ALL_VARIANTS,
-    TAEF1_CONFIG,
-    TAEF2_CONFIG,
-    TAESD_CONFIG,
-    TAESDXL_CONFIG,  # noqa: F401
-    TaesdVariantConfig,  # noqa: F401
-)
+with pytest.warns(DeprecationWarning, match=r"^mlx_taef\.variants\.\w+ is deprecated"):
+    from mlx_taef.variants import (
+        ALL_VARIANTS,
+        TAEF1_CONFIG,
+        TAEF2_CONFIG,
+        TAESD_CONFIG,
+        TAESDXL_CONFIG,  # noqa: F401
+        VARIANTS,
+        TaesdVariantConfig,  # noqa: F401
+    )
 
 
 def test_taef2_config_has_correct_latent_channels():
@@ -53,8 +55,6 @@ def test_all_variants_contains_four_entries():
 
 
 def test_each_variant_has_memory_cap_hint_gb_field() -> None:
-    from mlx_taef.variants import VARIANTS
-
     for name, cfg in VARIANTS.items():
         assert hasattr(cfg, "memory_cap_hint_gb"), f"{name} missing memory_cap_hint_gb"
         cap = cfg.memory_cap_hint_gb
@@ -64,8 +64,6 @@ def test_each_variant_has_memory_cap_hint_gb_field() -> None:
 
 
 def test_memory_cap_hint_defaults_per_variant() -> None:
-    from mlx_taef.variants import VARIANTS
-
     assert VARIANTS["taesd"].memory_cap_hint_gb is None
     assert VARIANTS["taesdxl"].memory_cap_hint_gb is None
     assert VARIANTS["taef1"].memory_cap_hint_gb == 1

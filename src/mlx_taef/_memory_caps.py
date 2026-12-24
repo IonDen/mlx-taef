@@ -9,13 +9,17 @@ where `mx.set_wired_limit` raises ValueError when asked to exceed that ceiling.
 
 This module computes caps that fit the actual device. On a 32 GB M1 Max
 (max_recommended ~25 GB) it returns (20, 22) unchanged. On a smaller runner it clamps below
-`max_recommended - HEADROOM_GB`.
+`max_recommended - HEADROOM_GB`. `get_memory_cap_hint` does not read the device: it returns the
+fixed `memory_cap_hint_gb` of the variant's kernel, or None where the kernel sets none.
 
 Ref: ml-explore/mlx-lm issue #883 (wired memory is the root cause of kernel-watchdog panics
 on Apple Silicon).
 """
 
 import mlx.core as mx
+
+from mlx_taef.errors import UnknownKernelError
+from mlx_taef.kernels import KERNELS
 
 DESIRED_WIRED_GB = 20
 DESIRED_MEMORY_GB = 22
@@ -56,4 +60,23 @@ def install_memory_caps() -> tuple[int, int]:
     return (wired_gb, memory_gb)
 
 
-__all__ = ["DESIRED_MEMORY_GB", "DESIRED_WIRED_GB", "compute_safe_caps_gb", "install_memory_caps"]
+def get_memory_cap_hint(variant: str) -> int | None:
+    """Return the per-variant `memory_cap_hint_gb` (GB) or None.
+
+    Raises:
+        KeyError: if `variant` is not a known variant name.
+    """
+    try:
+        kernel = KERNELS[variant]
+    except KeyError as e:
+        raise UnknownKernelError(f"unknown variant: {variant!r}") from e
+    return kernel.memory_cap_hint_gb
+
+
+__all__ = [
+    "DESIRED_MEMORY_GB",
+    "DESIRED_WIRED_GB",
+    "compute_safe_caps_gb",
+    "get_memory_cap_hint",
+    "install_memory_caps",
+]

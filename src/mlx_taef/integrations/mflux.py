@@ -62,6 +62,9 @@ def unpack_flux2_latent(
 ) -> mx.array:
     """Unpack mflux's packed `(B, N, 128)` FLUX.2 latent to the NHWC `(B, 2h, 2w, 32)` TAEF2 takes.
 
+    Supported public API for decoding a saved FLUX.2 latent without `LivePreviewCallback`: pass
+    the result to `TAEF2.decode`.
+
     Leave `bn_mean` / `bn_var` unset: TAEF2 decodes the normalized latent as mflux produces it.
     Passing the Flux2VAE batch-norm statistics applies the VAE's inverse first, which lowers
     fidelity against the full VAE decode; the parameters remain for callers that depend on it.

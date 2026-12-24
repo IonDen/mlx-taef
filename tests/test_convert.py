@@ -17,8 +17,14 @@ from mlx_taef.convert import (
     convert_hf_encoder_to_mlx,
 )
 from mlx_taef.errors import ConversionError
+from mlx_taef.kernels import KERNELS
+from mlx_taef.kernels._types import TaesdVariantConfig
 from mlx_taef.model import make_decoder, make_encoder
-from mlx_taef.variants import ALL_VARIANTS, TAEF2_CONFIG
+from mlx_taef.variants import _from_kernel
+
+
+def _config(name: str) -> TaesdVariantConfig:
+    return _from_kernel(KERNELS[name])
 
 
 def test_diffusers_key_mapper_decoder_gets_plus_one_offset():
@@ -153,9 +159,7 @@ def test_from_pretrained_local_raises_on_incomplete_decoder(tmp_path: Path) -> N
 
 
 def test_flatten_module_param_shapes_walks_nested_sequentials() -> None:
-    from mlx_taef.variants import TAEF2_CONFIG
-
-    shapes = _flatten_module_param_shapes(make_decoder(TAEF2_CONFIG))
+    shapes = _flatten_module_param_shapes(make_decoder(_config("taef2")))
     # First conv after Clamp at layers[1]: 32 -> 64, weight shape (64, 3, 3, 32) NHWC
     assert "layers.1.weight" in shapes
     assert shapes["layers.1.weight"] == (64, 3, 3, 32)
@@ -165,9 +169,9 @@ def test_flatten_module_param_shapes_walks_nested_sequentials() -> None:
 def test_taef2_conversion_produces_expected_keys(tmp_path: Path) -> None:
     """End-to-end: download taef2.safetensors and convert. Marked network because it hits HF."""
     out_path = tmp_path / "taef2_decoder.safetensors"
-    convert_hf_decoder_to_mlx(out_path=out_path, config=TAEF2_CONFIG)
+    convert_hf_decoder_to_mlx(out_path=out_path, config=_config("taef2"))
     weights = mx.load(str(out_path))
-    decoder = make_decoder(TAEF2_CONFIG)
+    decoder = make_decoder(_config("taef2"))
     expected_keys = set(_flatten_param_paths(decoder.parameters()))
     actual_keys = set(weights.keys())
     assert expected_keys == actual_keys, (
@@ -179,7 +183,7 @@ def test_taef2_conversion_produces_expected_keys(tmp_path: Path) -> None:
 @pytest.mark.network
 def test_conv_weights_are_transposed_to_nhwc(tmp_path: Path) -> None:
     out_path = tmp_path / "taef2_decoder.safetensors"
-    convert_hf_decoder_to_mlx(out_path=out_path, config=TAEF2_CONFIG)
+    convert_hf_decoder_to_mlx(out_path=out_path, config=_config("taef2"))
     weights = mx.load(str(out_path))
     # First conv after Clamp is layers[1] in the Sequential: 32 in -> 64 out, 3x3 kernel
     assert "layers.1.weight" in weights
@@ -191,7 +195,7 @@ def test_conv_weights_are_transposed_to_nhwc(tmp_path: Path) -> None:
 @pytest.mark.parametrize("variant_name", ["taesd", "taesdxl", "taef1", "taef2"])
 @pytest.mark.parametrize("role", ["decoder", "encoder"])
 def test_fresh_conversion_keys_match_model(variant_name: str, role: str, tmp_path: Path) -> None:
-    config = next(v for v in ALL_VARIANTS if v.name == variant_name)
+    config = _config(variant_name)
     out_path = tmp_path / f"{variant_name}_{role}.safetensors"
     if role == "decoder":
         convert_hf_decoder_to_mlx(out_path=out_path, config=config)
@@ -238,8 +242,7 @@ def _spy_verified_downloader(calls: list[tuple[object, ...]]):
 def test_legacy_loader_routes_builtin_configs_through_pinned_download(monkeypatch) -> None:
     """_load_role_state_dict uses the kernel system's pinned, sha-verified downloader."""
     from mlx_taef.convert import _load_role_state_dict
-    from mlx_taef.kernels import KERNELS, _conversion
-    from mlx_taef.variants import TAESD_CONFIG
+    from mlx_taef.kernels import _conversion
 
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(_conversion, "_download_and_verify", _spy_verified_downloader(calls))
@@ -250,9 +253,9 @@ def test_legacy_loader_routes_builtin_configs_through_pinned_download(monkeypatc
     )
 
     with pytest.raises(_RoutedThroughVerifierError):
-        _load_role_state_dict(TAEF2_CONFIG, role="decoder")
+        _load_role_state_dict(_config("taef2"), role="decoder")
     with pytest.raises(_RoutedThroughVerifierError):
-        _load_role_state_dict(TAESD_CONFIG, role="encoder")
+        _load_role_state_dict(_config("taesd"), role="encoder")
 
     taef2 = KERNELS["taef2"].source
     taesd = KERNELS["taesd"].source
@@ -276,7 +279,6 @@ def test_legacy_loader_uses_adhoc_unpinned_source_for_custom_configs(monkeypatch
     ad-hoc unpinned source instead of another kernel's pins."""
     from mlx_taef.convert import _load_role_state_dict
     from mlx_taef.kernels import _conversion
-    from mlx_taef.variants import TaesdVariantConfig
 
     custom = TaesdVariantConfig(
         name="custom",

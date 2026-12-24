@@ -175,3 +175,25 @@ class ModelKernel:
     memory_cap_hint_gb: int | None = None
     midblock_gn: bool = False
     """Whether taesd2d residual blocks include the FLUX.2 GroupNorm branch."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaesdVariantConfig:
+    """Flat variant config taken by the taesd2d builders and the weight converters."""
+
+    name: str
+    latent_channels: int
+    arch_variant: str | None
+    key_format: str
+    hf_repo: str
+    hf_filename: str | None
+    hf_decoder_filename: str | None
+    hf_encoder_filename: str | None
+    latent_magnitude: float = 3.0
+    latent_shift: float = 0.5
+    memory_cap_hint_gb: int | None = None
+
+    @property
+    def use_midblock_gn(self) -> bool:
+        """Whether the variant's Block layers use the midblock GroupNorm pool branch."""
+        return self.arch_variant == "flux_2"

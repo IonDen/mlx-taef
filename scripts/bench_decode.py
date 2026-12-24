@@ -26,8 +26,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from mlx_taef.errors import TaefError  # noqa: E402  (after sys.path tweak)
-from mlx_taef.variants import get_memory_cap_hint  # noqa: E402
+from mlx_taef._memory_caps import get_memory_cap_hint  # noqa: E402  (after sys.path tweak)
+from mlx_taef.errors import TaefError  # noqa: E402
 from scripts._caps import FULL_VAE_CAP_GB  # noqa: E402
 
 
