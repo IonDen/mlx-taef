@@ -16,8 +16,8 @@ if TYPE_CHECKING:
     from mlx_taef.kernels._types import Role, WeightSource
 
 from mlx_taef.errors import ConversionError
+from mlx_taef.kernels._types import TaesdVariantConfig
 from mlx_taef.model import make_decoder
-from mlx_taef.variants import TaesdVariantConfig
 
 logger = logging.getLogger(__name__)
 

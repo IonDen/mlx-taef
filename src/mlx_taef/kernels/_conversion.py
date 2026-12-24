@@ -5,9 +5,13 @@ NCHW->NHWC transpose + coverage-verify (introspecting the built arch module), re
 arch-shaped MLX state dict. Divergent architectures supply a new strategy here rather than
 editing shared convert internals.
 
-The `from mlx_taef.convert import ...` calls are deferred into the methods: importing them at
-module load creates a cycle (kernels.__init__ -> flux -> _conversion -> convert -> model ->
-variants(shim) -> kernels.KERNELS, which is not yet bound).
+The `from mlx_taef.convert import ...` calls are deferred into the methods because `convert` and
+`model` import `mlx_taef.kernels._types`, which first runs `kernels/__init__`. At module level
+they would close a cycle: convert -> kernels.__init__ -> flux -> _conversion -> convert, and
+model -> kernels.__init__ -> flux -> _conversion -> convert -> model. Either one raises
+`ImportError` (partially initialized module) when `convert` or `model` loads before `kernels`.
+The package root loads `kernels` first, which avoids the error; the deferred imports keep this
+module independent of that order.
 """
 
 import hashlib

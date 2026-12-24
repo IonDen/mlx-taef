@@ -7,13 +7,6 @@ import numpy as np
 import pytest
 
 from mlx_taef import TAEF1, TAEF2, TAESD, TAESDXL, Taef
-from mlx_taef.variants import (
-    TAEF1_CONFIG,
-    TAEF2_CONFIG,
-    TAESD_CONFIG,
-    TAESDXL_CONFIG,
-    TaesdVariantConfig,
-)
 
 CONVERTED_DIR = Path(__file__).parent / "converted"
 REF_DIR = Path(__file__).parent / "reference"
@@ -90,18 +83,17 @@ def test_taef2_scale_unscale_latents_roundtrip() -> None:
 
 
 @pytest.mark.parametrize(
-    ("variant_name", "cls", "config"),
+    ("variant_name", "cls"),
     [
-        ("taesd", TAESD, TAESD_CONFIG),
-        ("taesdxl", TAESDXL, TAESDXL_CONFIG),
-        ("taef1", TAEF1, TAEF1_CONFIG),
-        ("taef2", TAEF2, TAEF2_CONFIG),
+        ("taesd", TAESD),
+        ("taesdxl", TAESDXL),
+        ("taef1", TAEF1),
+        ("taef2", TAEF2),
     ],
 )
 def test_variant_decode_against_committed_reference(
     variant_name: str,
     cls: type[Taef],
-    config: TaesdVariantConfig,
 ) -> None:
     """Tier 2 parity for each variant: absolute pixel tolerance on 5 fixtures."""
     weights_path = CONVERTED_DIR / f"{variant_name}_decoder.safetensors"

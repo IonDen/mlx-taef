@@ -1,5 +1,7 @@
 """QwenImage is exported, bound to the qwen-image kernel, and kept out of the legacy convert CLI."""
 
+import pytest
+
 
 def test_qwenimage_exported_and_bound():
     import mlx_taef
@@ -11,7 +13,8 @@ def test_qwenimage_exported_and_bound():
 
 def test_qwenimage_excluded_from_legacy_variants():
     # The legacy `convert` CLI path is TAESD-only; qwen-image (like zimage) is excluded.
-    from mlx_taef.variants import VARIANTS
+    with pytest.warns(DeprecationWarning, match=r"mlx_taef\.variants\.VARIANTS is deprecated"):
+        from mlx_taef.variants import VARIANTS
 
     assert "qwen-image" not in VARIANTS
 
