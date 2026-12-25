@@ -479,9 +479,34 @@ def _refuse_real_model(*args: object, **kwargs: object) -> None:
     raise AssertionError("a test reached a real mflux model constructor")
 
 
+def _refuse_download(*args: object, **kwargs: object) -> None:
+    raise AssertionError("a test reached a real weight download")
+
+
+def _download_entry_points() -> dict[str, tuple[object, str]]:
+    """The names a capture can reach a weight download by: huggingface_hub's own
+    `snapshot_download`, the copies mflux's model, tokenizer and LoRA loaders bound at import, and
+    mlx-taef's converter, which `from_pretrained` imports on each call."""
+    import huggingface_hub
+    import mflux.models.common.resolution.lora_resolution as lora_resolution
+    import mflux.models.common.resolution.path_resolution as path_resolution
+    import mflux.models.common.tokenizer.tokenizer_loader as tokenizer_loader
+
+    import mlx_taef.download as taef_download
+
+    return {
+        "huggingface_hub": (huggingface_hub, "snapshot_download"),
+        "mflux model files": (path_resolution, "snapshot_download"),
+        "mflux tokenizer files": (tokenizer_loader, "snapshot_download"),
+        "mflux LoRA files": (lora_resolution, "snapshot_download"),
+        "mlx-taef weights": (taef_download, "get_or_convert"),
+    }
+
+
 @pytest.fixture(autouse=True)
 def _refuse_real_mflux_models(monkeypatch) -> None:
-    """Any test here that reaches a real mflux model constructor fails on the spot.
+    """Any test here that reaches a real mflux model constructor or a weight download fails on
+    the spot.
 
     A real constructor would download or load gigabytes of weights; the fakes below replace
     the class in its mflux module, so only a routing mistake can reach these guards. The
@@ -490,6 +515,8 @@ def _refuse_real_mflux_models(monkeypatch) -> None:
     """
     for cls in _real_mflux_model_classes().values():
         monkeypatch.setattr(cls, "__init__", _refuse_real_model)
+    for owner, name in _download_entry_points().values():
+        monkeypatch.setattr(owner, name, _refuse_download)
 
 
 @pytest.mark.parametrize("name", ["Flux1", "Flux2Klein", "Flux3Klein", "ZImage", "Krea2"])
@@ -501,6 +528,44 @@ def test_the_real_model_guard_covers_every_constructor_capture_can_reach(name: s
 
     with pytest.raises(AssertionError, match="real mflux model constructor"):
         cls(quantize=None, model_config=None)
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "huggingface_hub",
+        "mflux model files",
+        "mflux tokenizer files",
+        "mflux LoRA files",
+        "mlx-taef weights",
+    ],
+)
+def test_the_download_guard_covers_each_download_a_capture_can_reach(place: str) -> None:
+    """Positive control for the listed places, the ones a capture can reach; other download
+    functions (`hf_hub_download`) are not guarded. The identity check runs first: calling an
+    unguarded one would start the download."""
+    owner, name = _download_entry_points()[place]
+    assert getattr(owner, name) is _refuse_download, f"{place} is not guarded"
+
+    with pytest.raises(AssertionError, match="real weight download"):
+        getattr(owner, name)()
+
+
+def test_the_download_guard_stops_mflux_and_mlx_taef_loading_weights() -> None:
+    """Positive control through the real callers: a guard on `huggingface_hub` alone would miss
+    the copy mflux's resolver holds, and one on the wrong mlx-taef module would miss the
+    `from_pretrained` lookup. The identity check runs first, so nothing is downloaded here."""
+    from mflux.models.common.resolution.path_resolution import PathResolution
+
+    from mlx_taef import TAEF2
+
+    for place, (owner, name) in _download_entry_points().items():
+        assert getattr(owner, name) is _refuse_download, f"{place} is not guarded"
+
+    with pytest.raises(AssertionError, match="real weight download"):
+        PathResolution.resolve("no-such-org/no-such-model", ["vae/*.safetensors"])
+    with pytest.raises(AssertionError, match="real weight download"):
+        TAEF2.from_pretrained(include_encoder=False)
 
 
 class _FakeFlux3Klein:

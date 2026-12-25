@@ -66,6 +66,21 @@ jobs:
         run: pip install uv==0.13.15
       - name: Sync
         run: uv sync --frozen --group typecheck
+      - name: Check uv runs the matrix Python
+        # uv picks its own interpreter; a leg that silently ran another Python would prove
+        # nothing about the version it is named after.
+        env:
+          MATRIX_PYTHON: ${{ matrix.python }}
+        run: |
+          uv run python -c '
+          import os
+          import sys
+          wanted = os.environ["MATRIX_PYTHON"]
+          found = f"{sys.version_info.major}.{sys.version_info.minor}"
+          print(f"uv runs Python {found}; the matrix names {wanted}")
+          if found != wanted:
+              raise SystemExit(f"expected Python {wanted}, got {found}")
+          '
       - name: Mypy
         run: uv run mypy ${{ matrix.mypy-flags }} src/mlx_taef
 
@@ -86,6 +101,21 @@ jobs:
         run: pip install uv==0.13.15
       - name: Sync (test group only — keep CI light)
         run: uv sync --frozen --group test
+      - name: Check uv runs the matrix Python
+        # uv picks its own interpreter; a leg that silently ran another Python would prove
+        # nothing about the version it is named after.
+        env:
+          MATRIX_PYTHON: ${{ matrix.python }}
+        run: |
+          uv run python -c '
+          import os
+          import sys
+          wanted = os.environ["MATRIX_PYTHON"]
+          found = f"{sys.version_info.major}.{sys.version_info.minor}"
+          print(f"uv runs Python {found}; the matrix names {wanted}")
+          if found != wanted:
+              raise SystemExit(f"expected Python {wanted}, got {found}")
+          '
       - name: Run unit + parity tests
         env:
           HF_HUB_OFFLINE: "1"

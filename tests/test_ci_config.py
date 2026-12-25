@@ -8,6 +8,7 @@ import textwrap
 import tomllib
 import types
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from packaging.requirements import InvalidRequirement, Requirement
@@ -1180,6 +1181,136 @@ def test_ci_typecheck_steps_read_the_matrix_values() -> None:
     lines = _job_lines("typecheck")
     assert "python-version: ${{ matrix.python }}" in lines
     assert "run: uv run mypy ${{ matrix.mypy-flags }} src/mlx_taef" in lines
+
+
+_MATRIX_JOBS = ("test", "typecheck")
+_INTERPRETER_CHECK_OPENING = "uv run python -c '"
+_INTERPRETER_CHECK_ENV = "MATRIX_PYTHON: ${{ matrix.python }}"
+
+# A key that can skip a step or hide its exit status, also as the step's first key (`- if:`).
+_STEP_SWITCH = re.compile(r"""(?:-\s+)?['"]?(?:if|continue-on-error|shell)['"]?\s*:""")
+# uv's own way to pick another interpreter: `--python 3.13`, `--python=3.13` or `-p 3.13`, but
+# not mypy's `--python-version`.
+_UV_PYTHON_OPTION = re.compile(r"(?:^|\s)(?:--python(?:[\s=]|$)|-p\s*(?:python|\d))")
+
+
+class _VersionInfo(NamedTuple):
+    """`sys.version_info` as an inline program may read it: by name, index or slice."""
+
+    major: int
+    minor: int
+    micro: int = 4
+    releaselevel: str = "final"
+    serial: int = 0
+
+
+def _interpreter_check(job_id: str) -> tuple[int, str, str]:
+    """(step index, program, closing line) of the one program in a matrix job that reads the
+    running interpreter's version."""
+    programs = _inline_programs(job_id, _CI_WORKFLOW)
+    checks = [found for found in programs if "version_info" in found[1]]
+    assert len(checks) == 1, f"the {job_id} job does not check its interpreter once: {programs}"
+    return checks[0]
+
+
+def _run_interpreter_check(
+    monkeypatch: pytest.MonkeyPatch, job_id: str, matrix: str, running: tuple[int, int]
+) -> None:
+    """Execute the job's interpreter check on the `matrix` leg as Python `running` would."""
+    _, program, _ = _interpreter_check(job_id)
+    with monkeypatch.context() as patched:
+        patched.setenv("MATRIX_PYTHON", matrix)
+        patched.setattr(sys, "version_info", _VersionInfo(*running))
+        _exec_program(patched, program, "0.24.0", "13.0.0", f"<ci.yml {job_id} interpreter check>")
+
+
+@pytest.mark.parametrize("version", SUPPORTED_PYTHONS)
+@pytest.mark.parametrize("job_id", _MATRIX_JOBS)
+def test_ci_interpreter_check_passes_on_the_matrix_python(
+    monkeypatch: pytest.MonkeyPatch, job_id: str, version: str
+) -> None:
+    """The one-line bug this catches: a check that compares the patch release too, or fails on
+    every leg."""
+    major, minor = version.split(".")
+    try:
+        _run_interpreter_check(monkeypatch, job_id, version, (int(major), int(minor)))
+    except SystemExit as exit_:
+        pytest.fail(f"the check exited with code {exit_.code!r} on Python {version}")
+
+
+@pytest.mark.parametrize(
+    ("matrix", "running"),
+    [("3.11", (3, 12)), ("3.14", (3, 13)), ("3.11", (3, 1)), ("3.1", (3, 11)), ("3.13", (4, 13))],
+)
+@pytest.mark.parametrize("job_id", _MATRIX_JOBS)
+def test_ci_interpreter_check_fails_the_job_on_another_python(
+    monkeypatch: pytest.MonkeyPatch, job_id: str, matrix: str, running: tuple[int, int]
+) -> None:
+    """uv picks its own interpreter, so a leg named 3.14 can run on another Python and still be
+    green. The one-line bug this catches: a check that only prints, exits 0, compares prefixes
+    (`3.11`.startswith(`3.1`)), accepts any newer Python, or looks at the minor alone."""
+    with pytest.raises(SystemExit) as exit_:
+        _run_interpreter_check(monkeypatch, job_id, matrix, running)
+
+    code = exit_.value.code
+    assert isinstance(code, str) or (isinstance(code, int) and code != 0), code
+
+
+@pytest.mark.parametrize(
+    ("job_id", "work"), [("test", "uv run pytest"), ("typecheck", "uv run mypy")]
+)
+def test_ci_interpreter_check_runs_what_the_job_runs_and_can_fail_it(
+    job_id: str, work: str
+) -> None:
+    """The check fails the job only through its step's exit status, and only speaks for the
+    interpreter a plain `uv run` picks. The one-line bug this catches: the step placed after the
+    work or before the sync that builds the environment, `setup-python`'s own `python` checked
+    instead of uv's, `' || true`, `continue-on-error`, an `if:`, a `shell:` that swallows the
+    exit status, or a version written by hand instead of the leg's."""
+    steps = _job_steps(job_id)
+    index, _, closing = _interpreter_check(job_id)
+    step = steps[index]
+
+    (sync,) = _step_indices(steps, "uv sync")
+    (work_step,) = _step_indices(steps, work)
+    assert sync < index < work_step, steps
+    assert closing == "'"
+    assert step[-1] == "'", step
+    assert "env:" in step, step
+    assert _INTERPRETER_CHECK_ENV in step, step
+    opening = [line for line in step if "python -c '" in line]
+    assert opening == [_INTERPRETER_CHECK_OPENING], step
+    assert step[step.index(_INTERPRETER_CHECK_OPENING) - 1] == "run: |", step
+    assert [line for line in _job_lines(job_id) if _STEP_SWITCH.match(line)] == []
+    assert _top_level_block("defaults") == []  # a workflow-wide `shell:` would do the same
+
+
+@pytest.mark.parametrize(
+    ("job_id", "work"), [("test", "uv run pytest "), ("typecheck", "uv run mypy ")]
+)
+def test_ci_matrix_jobs_check_and_work_on_the_same_interpreter(job_id: str, work: str) -> None:
+    """The check speaks for the work only when both leave the choice to uv. The one-line bug
+    this catches: `UV_PYTHON` set on one step, `--python` on the work or on the sync, or the
+    work started by `python -m`, which is setup-python's interpreter and not uv's."""
+    lines = _job_lines(job_id)
+
+    assert [line for line in lines if "UV_PYTHON" in line] == []
+    assert [line for line in lines if _UV_PYTHON_OPTION.search(line)] == []
+    tool = work.split()[-1]
+    started = [line.removeprefix("run: ") for line in lines if f" {tool} " in line]
+    assert len(started) == 1, started
+    assert started[0].startswith(work), started
+
+
+@pytest.mark.parametrize("job_id", _MATRIX_JOBS)
+def test_ci_matrix_jobs_run_every_leg_to_the_end(job_id: str) -> None:
+    """With GitHub's default the first red leg cancels the others, so one broken Python hides
+    the state of the rest. The one-line bug this catches: `fail-fast: false` dropped or turned
+    to `true`."""
+    lines = _job_lines(job_id)
+
+    assert [line for line in lines if line.startswith("fail-fast:")] == ["fail-fast: false"]
+    assert lines.index("strategy:") < lines.index("fail-fast: false") < lines.index("steps:")
 
 
 def test_ruff_targets_the_lowest_supported_version() -> None:
