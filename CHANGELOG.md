@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The same script records each image's sha256 in its unit result and reuses or resumes the unit only
   with that image. An interrupted publish no longer leaves the old report beside new results.
   Results published before this change have no sha256 and are measured again.
+- CI installs uv 0.14.0 instead of 0.13.15, the version that now writes `uv.lock`.
 
 ### Deprecated
 - Reading `TAESD_CONFIG`, `TAESDXL_CONFIG`, `TAEF1_CONFIG`, `TAEF2_CONFIG`, `ALL_VARIANTS` or
