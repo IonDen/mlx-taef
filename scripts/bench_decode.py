@@ -12,6 +12,7 @@ Sentinel contract (deliberate tightening of mlx-teacache template):
 
 import argparse
 import json
+import re
 import statistics
 import subprocess
 import sys
@@ -436,9 +437,10 @@ class _ReferenceThunk:
     """A full-VAE decode thunk that also says how its reference was built.
 
     `reference_info` holds `family`, `quantize` (int bits, or None for bf16), `decode_mode`
-    (the model's `vae.decode_mode`, or None when the VAE has no such attribute) and `source`:
+    (the model's `vae.decode_mode`, or None when the VAE has no such attribute), `weight_dtypes`
+    (the sorted MLX names of every dtype among the loaded VAE's parameters) and `source`:
     `full-model` when a whole mflux model was built, `vae-only` (with `repo_id`,
-    `file_pattern`, the snapshot `revision` mflux resolved, mflux's `revision_pinned` and
+    `file_pattern`, the snapshot `revision` loaded, mflux's `revision_pinned` and
     `vae_files_sha256`, the streamed sha256 of each VAE file loaded) when only the VAE file was
     loaded.
     """
@@ -451,6 +453,15 @@ class _ReferenceThunk:
         return self._decode()
 
 
+def _weight_dtypes(vae: Any) -> list[str]:
+    """The sorted names of every dtype among a VAE's parameters, such as `["bfloat16"]`."""
+    from mlx.utils import tree_flatten
+
+    return sorted(
+        {str(a.dtype).removeprefix("mlx.core.") for _, a in tree_flatten(vae.parameters())}
+    )
+
+
 def _reference_info(
     vae: Any, *, family: str, quantize: int | None, source: str = "full-model"
 ) -> dict[str, Any]:
@@ -459,6 +470,7 @@ def _reference_info(
         "quantize": quantize,
         "decode_mode": getattr(vae, "decode_mode", None),
         "source": source,
+        "weight_dtypes": _weight_dtypes(vae),
     }
 
 
@@ -473,17 +485,87 @@ _FLUX2_VAE_REPO = "black-forest-labs/FLUX.2-klein-4B"
 _FLUX2_VAE_FILE_PATTERN = "vae/*.safetensors"
 
 
+def _vae_safetensors(snapshot: Path) -> list[Path]:
+    """The files mflux's loader reads from a snapshot's `vae/`: every *.safetensors but `._` ones.
+
+    Read from `WeightLoader` in mflux 0.24.0; `._` files are macOS sidecars.
+    """
+    return sorted(
+        f for f in (snapshot / "vae").glob("*.safetensors") if not f.name.startswith("._")
+    )
+
+
+# One member of a sharded weight set, as `<name>-00001-of-00002.safetensors`.
+_SHARD_NAME = re.compile(r"(.+)-[0-9]{5}-of-([0-9]{5})\.safetensors")
+
+
+def _missing_vae_files(snapshot: Path) -> str | None:
+    """What stops a snapshot's `vae/` from loading; None when every file is there.
+
+    A `*.safetensors` link whose blob is gone counts as missing, and so does a shard that a
+    `*.safetensors.index.json` names and the folder does not hold. A file named as one of a
+    numbered set (`<name>-00001-of-00002.safetensors`) needs every member of that set, with or
+    without an index.
+    """
+    vae_dir = snapshot / "vae"
+    needed = {f.name for f in _vae_safetensors(snapshot)}
+    if not needed:
+        return "it holds no vae/*.safetensors file"
+    for index in sorted(vae_dir.glob("*.safetensors.index.json")):
+        if index.name.startswith("._"):
+            continue
+        try:
+            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            needed.update(str(shard) for shard in weight_map.values())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return f"its weight index vae/{index.name} cannot be read"
+    for shard in [match for name in needed if (match := _SHARD_NAME.fullmatch(name))]:
+        name, total = shard.groups()
+        needed.update(f"{name}-{i:05d}-of-{total}.safetensors" for i in range(1, int(total) + 1))
+    missing = sorted(name for name in needed if not (vae_dir / name).is_file())
+    return f"missing from vae/: {', '.join(missing)}" if missing else None
+
+
+def _pinned_vae_snapshot(repo_id: str) -> Path:
+    """The local Hugging Face cache folder of `repo_id` at the commit mflux pins.
+
+    Only that folder counts: not another snapshot of the repo, not a folder of the same name in
+    the working directory. Nothing is downloaded. A repo without a pin, or a snapshot whose VAE
+    files are not all there, raises `TaefError`; the second names the command that fetches them.
+    """
+    import huggingface_hub.constants as hf_constants
+    from mflux.models.common.resolution.model_revisions import ModelRevisions
+
+    pinned = ModelRevisions.get(repo_id)
+    if pinned is None:
+        raise TaefError(f"mflux pins no revision for {repo_id!r}; no VAE-only reference")
+    snapshot = (
+        Path(hf_constants.HF_HUB_CACHE)
+        / f"models--{repo_id.replace('/', '--')}"
+        / "snapshots"
+        / pinned
+    )
+    problem = _missing_vae_files(snapshot)
+    if problem is not None:
+        raise TaefError(
+            f"the VAE of {repo_id!r} at mflux's pinned revision {pinned} is not complete in the "
+            f"local Hugging Face cache ({snapshot}): {problem}. The VAE-only reference never "
+            f"downloads; fetch it first:\n"
+            f'  hf download {repo_id} --revision {pinned} --include "vae/*"'
+        )
+    return snapshot
+
+
 def _load_flux2_vae_only() -> tuple[Any, dict[str, Any]]:
     """Build a bf16 Flux2VAE from the Klein 4B VAE file alone, as mflux's Lens does.
 
     No transformer, no text encoder, and the low-memory strip decode `Flux2Klein` also sets.
-    The folder is resolved once, the way `WeightLoader.load_single` does (mflux pins the
-    revision), then loaded from and hashed, so the facts returned describe the bytes loaded:
-    the snapshot revision, mflux's pin and each VAE file's sha256.
+    mflux's pinned snapshot must already be in the local cache (`_pinned_vae_snapshot`): this
+    never downloads. The facts returned describe the bytes loaded: the snapshot revision,
+    mflux's pin and each VAE file's sha256.
     """
     import mlx.core as mx
     from mflux.models.common.resolution.model_revisions import ModelRevisions
-    from mflux.models.common.resolution.path_resolution import PathResolution
     from mflux.models.common.vae.block_decoder import VAEBlockDecoder
     from mflux.models.common.weights.loading.weight_applier import WeightApplier
     from mflux.models.common.weights.loading.weight_loader import WeightLoader
@@ -493,25 +575,18 @@ def _load_flux2_vae_only() -> tuple[Any, dict[str, Any]]:
     vae_component = next(c for c in Flux2KleinWeightDefinition.get_components() if c.name == "vae")
     from scripts.compare_vae_values import sha256_file
 
-    root = PathResolution.resolve(path=_FLUX2_VAE_REPO, patterns=[_FLUX2_VAE_FILE_PATTERN])
-    if root is None:
-        raise ValueError(f"resolved nothing for the VAE of {_FLUX2_VAE_REPO!r}")
+    root = _pinned_vae_snapshot(_FLUX2_VAE_REPO)
     vae_weights = WeightLoader.load_single_local(component=vae_component, root_path=root)
     vae = flux2_vae_module.Flux2VAE()
     vae.decode_mode = VAEBlockDecoder.LOW_MEMORY
     WeightApplier.apply_and_quantize_single(vae_weights, vae, vae_component, None)
     mx.eval(vae.parameters())
-    # The files mflux's loader reads from vae/ (`WeightLoader._load_mlx_native`, mflux 0.24.0):
-    # every *.safetensors there except macOS `._` sidecars.
-    vae_files = sorted(
-        f
-        for f in (root / vae_component.hf_subdir).glob("*.safetensors")
-        if not f.name.startswith("._")
-    )
     facts = {
-        "revision": root.name if root.parent.name == "snapshots" else None,
+        "revision": root.name,
         "revision_pinned": ModelRevisions.get(_FLUX2_VAE_REPO),
-        "vae_files_sha256": {f.relative_to(root).as_posix(): sha256_file(f) for f in vae_files},
+        "vae_files_sha256": {
+            f.relative_to(root).as_posix(): sha256_file(f) for f in _vae_safetensors(root)
+        },
     }
     return vae, facts
 
@@ -522,7 +597,7 @@ def _prep_full_vae_flux2(
     """Construct full FLUX.2 Klein VAE + unpack (UN-timed); thunk decodes → NHWC uint8.
 
     `quantize` is the reference's weight precision. None (bf16) loads only the VAE file of
-    `black-forest-labs/FLUX.2-klein-4B`, with no transformer or text encoder download; 4 or 8
+    `black-forest-labs/FLUX.2-klein-4B`, which must already be in the local cache; 4 or 8
     build `Flux2Klein` at that precision, which also reaches the VAE's attention Linear layers.
     The default 4 is the precision the committed fixture was scored at.
     """
@@ -573,16 +648,13 @@ def _load_flux3_vae_only(family: str) -> tuple[Any, dict[str, Any]]:
     The same VAE `Flux3Initializer` builds (mflux 0.24.0, flux3_initializer.py
     `_init_models` / `_apply_weights`): class `Flux2VAE`, the low-memory strip decode, the
     weight definition's `vae` component for this family, no quantization. No transformer, no
-    text encoder. The pinned snapshot must already hold the VAE files: this never downloads (a
-    missing file raises before mflux's resolver, whose last rule is a Hub download, is asked).
-    Returns the VAE and the facts of the bytes loaded: repo, snapshot revision, mflux's pin,
-    each VAE file's sha256.
+    text encoder. mflux's pinned snapshot must already be in the local cache
+    (`_pinned_vae_snapshot`): this never downloads. Returns the VAE and the facts of the bytes
+    loaded: repo, snapshot revision, mflux's pin, each VAE file's sha256.
     """
-    import huggingface_hub.constants as hf_constants
     import mlx.core as mx
     from mflux.models.common.config.model_config import ModelConfig
     from mflux.models.common.resolution.model_revisions import ModelRevisions
-    from mflux.models.common.resolution.path_resolution import PathResolution
     from mflux.models.common.vae.block_decoder import VAEBlockDecoder
     from mflux.models.common.weights.loading.weight_applier import WeightApplier
     from mflux.models.common.weights.loading.weight_loader import WeightLoader
@@ -600,40 +672,20 @@ def _load_flux3_vae_only(family: str) -> tuple[Any, dict[str, Any]]:
     repo_id = model_config.model_name
     definition = Flux3Initializer.weight_definition(model_config)
     vae_component = next(c for c in definition.get_components() if c.name == "vae")
-    pinned = ModelRevisions.get(repo_id)
-    if pinned is None:
-        raise TaefError(f"mflux pins no revision for {repo_id!r}; no VAE-only reference")
-    snapshot = (
-        Path(hf_constants.HF_HUB_CACHE)
-        / f"models--{repo_id.replace('/', '--')}"
-        / "snapshots"
-        / pinned
-    )
-    if not any(f.is_file() for f in snapshot.glob(_FLUX3_VAE_FILE_PATTERN)):
-        raise TaefError(
-            f"the VAE of {repo_id!r} at mflux's pinned revision {pinned} is not in the local "
-            f"Hugging Face cache ({snapshot / vae_component.hf_subdir}); the VAE-only reference "
-            "never downloads: fetch it first"
-        )
-    root = PathResolution.resolve(path=repo_id, patterns=[_FLUX3_VAE_FILE_PATTERN])
-    if root is None:
-        raise TaefError(f"resolved nothing for the VAE of {repo_id!r}")
+    root = _pinned_vae_snapshot(repo_id)
     vae_weights = WeightLoader.load_single_local(component=vae_component, root_path=root)
     vae = flux2_vae_module.Flux2VAE()
     vae.decode_mode = VAEBlockDecoder.LOW_MEMORY
     WeightApplier.apply_and_quantize_single(vae_weights, vae, vae_component, None)
     mx.eval(vae.parameters())
-    vae_files = sorted(
-        f
-        for f in (root / vae_component.hf_subdir).glob("*.safetensors")
-        if not f.name.startswith("._")
-    )
     facts = {
         "repo_id": repo_id,
         "file_pattern": _FLUX3_VAE_FILE_PATTERN,
-        "revision": root.name if root.parent.name == "snapshots" else None,
-        "revision_pinned": pinned,
-        "vae_files_sha256": {f.relative_to(root).as_posix(): sha256_file(f) for f in vae_files},
+        "revision": root.name,
+        "revision_pinned": ModelRevisions.get(repo_id),
+        "vae_files_sha256": {
+            f.relative_to(root).as_posix(): sha256_file(f) for f in _vae_safetensors(root)
+        },
     }
     return vae, facts
 

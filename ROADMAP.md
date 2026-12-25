@@ -42,7 +42,7 @@ A non-binding sketch of where the library is headed. Each item lists status, eff
 
 ## Known-upstream variants, not yet supported
 
-These are upstream [`madebyollin/taesd`](https://github.com/madebyollin/taesd) variants that mlx-taef does not support as of v0.9.2. Each needs its own integration and a calibration pass against the full VAE.
+These are upstream [`madebyollin/taesd`](https://github.com/madebyollin/taesd) variants that mlx-taef does not support yet. Each needs its own integration and a calibration pass against the full VAE.
 
 - **TAESD3** — for Stable Diffusion 3 / 3.5.
 - **TAESANA** — for Sana. Whether upstream publishes a checkpoint for it is unconfirmed.
