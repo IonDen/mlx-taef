@@ -41,7 +41,7 @@ MFLUX_FLOOR_MINOR = "0.24"
 
 # The uv every workflow installs before its frozen sync. Bump it together with the
 # `pip install uv==` lines in ci.yml and mflux-latest.yml.
-UV_VERSION = "0.13.15"
+UV_VERSION = "0.14.0"
 
 # The four mflux modules the floor guard must import, so a floor mflux that fails to import
 # turns the job red instead of letting the suite's `pytest.importorskip` skip the mflux tests.
@@ -807,13 +807,13 @@ def test_pillow_pin_reading_flags_every_spelling_that_rejects_13(run_line: str) 
 @pytest.mark.parametrize(
     "run_line",
     [
-        "run: pip install uv==0.13.15",
+        "run: pip install uv==0.14.0",
         'run: uv pip install --no-deps "mflux==0.24.*"',
         "run: uv pip install --upgrade-package mflux mflux",
         'run: uv pip install "Pillow>=13" pillow',
         "run: pip install -r requirements.txt ./dist/pkg.whl",
         'run: echo "Pillow<12 is not installed here"',
-        'run: pip install uv==0.13.15 && echo "pillow==12.*"',
+        'run: pip install uv==0.14.0 && echo "pillow==12.*"',
     ],
 )
 def test_pillow_pin_reading_passes_installs_that_admit_13(run_line: str) -> None:
