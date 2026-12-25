@@ -61,7 +61,12 @@ _REGISTRY_CASES: list[tuple[str, list[str], str | None]] = [
     ("Tongyi-MAI/Z-Image-Turbo", ["z-image-turbo", "zimage-turbo"], "zimage"),
     ("Tongyi-MAI/Z-Image-Turbo", ["z-image-turbo-controlnet", "z-image-controlnet"], "zimage"),
     ("krea/Krea-2-Turbo", ["krea-2", "krea2"], "krea2"),
-    ("Qwen/Qwen-Image-2.1", ["qwen-image-2.1", "qwen-2.1", "qwen-image-21"], None),
+    (
+        "Qwen/Qwen-Image-2.1",
+        # The last alias is mflux 0.25's, dated in _REGISTRY_ALIAS_INTRODUCED_IN.
+        ["qwen-image-2.1", "qwen-2.1", "qwen-image-21", "qwen-image-2-1"],
+        None,
+    ),
     ("krea/Krea-2-Raw", ["krea-2-raw", "krea2-raw"], "krea2"),
     ("Comfy-Org/Lens", ["lens-turbo", "lens"], None),
     ("briaai/FIBO", ["fibo"], None),
@@ -90,8 +95,9 @@ def test_every_mflux_registry_entry_resolves_to_its_kernel_or_is_rejected(
 # Registry keys mflux added after the hand-written table above and before the 0.24 floor
 # (model_name, aliases; base_model is None for all), first read 2026-10-23 from mflux's tagged
 # source -> expected kernel name, or None when no tiny decoder here previews the model. Alias
-# lists are copied whole, in mflux's order (the key-named alias first); a guard test below
-# compares each row with the installed 0.24 registry.
+# lists are copied whole, in mflux's order (the key-named alias first), with the aliases mflux 0.25
+# appended (dated in `_REGISTRY_ALIAS_INTRODUCED_IN`); a guard test below compares each row with
+# the installed registry.
 # - qwen-image-edit-2511: the Qwen-Image edit family under its own key, so it loads the 2511
 #   weights instead of 2509 (same edit pipeline and Qwen-Image VAE as `qwen-image-edit`).
 # - krea-2-controlnet-depth: Krea 2 Turbo plus a depth ControlNet on the same transformer and VAE.
@@ -107,7 +113,7 @@ def test_every_mflux_registry_entry_resolves_to_its_kernel_or_is_rejected(
 #   with Comfy-Org/Lens vae/flux2-vae.safetensors, the file with the sha256 above: all 251 equal
 #   after a bf16 cast. FLUX.2-dev's own file was not compared.
 #   TAEF2 previews of a real FLUX 3 Image Klein generation were checked against the full FLUX 3
-#   VAE (COMPARISON.md); the base model shares that VAE and latent layout but was not generated.
+#   VAE (COMPARISON.md). The base model shares that VAE and latent layout; it was not run.
 # - Ming-Image 0.1 Design: no tiny decoder for it.
 _MFLUX_0_23_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     "qwen-image-edit-2511": (
@@ -122,12 +128,23 @@ _MFLUX_0_23_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     ),
     "qwen-image-2.1-turbo": (
         "Qwen/Qwen-Image-2.1-Turbo",
-        ["qwen-image-2.1-turbo", "qwen-2.1-turbo", "qwen-image-21-turbo", "qwen-image-turbo-21"],
+        [
+            "qwen-image-2.1-turbo",
+            "qwen-2.1-turbo",
+            "qwen-image-21-turbo",
+            "qwen-image-turbo-21",
+            "qwen-image-2-1-turbo",
+        ],
         None,
     ),
     "qwen-image-2.1-controlnet-union": (
         "Qwen/Qwen-Image-2.1",
-        ["qwen-image-2.1-controlnet-union", "qwen-image-2.1-controlnet", "qwen-2.1-controlnet"],
+        [
+            "qwen-image-2.1-controlnet-union",
+            "qwen-image-2.1-controlnet",
+            "qwen-2.1-controlnet",
+            "qwen-image-2-1-controlnet-union",
+        ],
         None,
     ),
     "qwen-image-2.1-turbo-controlnet-union": (
@@ -160,14 +177,15 @@ _MFLUX_0_23_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
 # Registry keys mflux 0.24 added, as mflux 0.24.0's `model_config.py` builds them (model_name,
 # aliases in mflux's order; base_model is None for all), read 2026-10-28 from the installed
 # source -> None: no tiny decoder in this library previews any of them, and no prefix or alias
-# here may claim one (Iris, MOSS-Image, Anima, FIBO 2.0).
+# here may claim one (Iris, MOSS-Image, Anima, FIBO 2.0). Aliases mflux 0.25 appended are listed
+# too and dated in `_REGISTRY_ALIAS_INTRODUCED_IN`.
 _MFLUX_0_24_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     "iris-3b": ("speridlabs/iris-3b", ["iris-3b", "iris-3b-turbo", "iris-turbo", "iris"], None),
     "iris-3b-base": ("speridlabs/iris-3b", ["iris-3b-base", "iris-base"], None),
-    "fibo2": ("briaai/Fibo-2.0-dev", ["fibo2", "fibo-2.0-dev"], None),
+    "fibo2": ("briaai/Fibo-2.0-dev", ["fibo2", "fibo-2.0-dev", "fibo-2-0-dev"], None),
     "fibo2-edit-turbo": (
         "briaai/Fibo-2.0-edit-turbo",
-        ["fibo2-edit-turbo", "fibo-2-edit-turbo", "fibo-2.0-edit-turbo"],
+        ["fibo2-edit-turbo", "fibo-2-edit-turbo", "fibo-2.0-edit-turbo", "fibo-2-0-edit-turbo"],
         None,
     ),
     "moss-image-sft": (
@@ -181,8 +199,27 @@ _MFLUX_0_24_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
     "anima-base": ("circlestone-labs/Anima", ["anima-base"], None),
 }
 
-# Every key the two tables above classify, with the strings mflux 0.24 builds for it.
-_MFLUX_NEW_KEYS = {**_MFLUX_0_23_NEW_KEYS, **_MFLUX_0_24_NEW_KEYS}
+# Registry keys mflux 0.25 added, as mflux 0.25.0's `model_config.py` builds them (model_name,
+# aliases in mflux's order; base_model is None for all), read 2026-12-24 from the tagged source
+# (`v.0.25.0`) -> None: no tiny decoder in this library previews any of them, and no prefix or
+# alias here may claim one (SenseNova U1.5, DreamLite, Ideogram 4.6).
+_MFLUX_0_25_NEW_KEYS: dict[str, tuple[str, list[str], str | None]] = {
+    "sensenova-u1.5": (
+        "sensenova/SenseNova-U1.5-8B-MoT",
+        ["sensenova-u1.5", "sensenova-u1.5-8b-mot", "sensenova"],
+        None,
+    ),
+    "dreamlite": ("carlofkl/DreamLite-base", ["dreamlite", "dreamlite-base"], None),
+    "dreamlite-mobile": ("carlofkl/DreamLite-mobile", ["dreamlite-mobile"], None),
+    "ideogram-4.6-dev": (
+        "ideogram-ai/Ideogram-4.6-dev",
+        ["ideogram-4.6-dev", "ideogram4.6-dev", "ideogram-4.6", "ideogram4.6"],
+        None,
+    ),
+}
+
+# Every key the three tables above classify, with the strings mflux up to 0.25 builds for it.
+_MFLUX_NEW_KEYS = {**_MFLUX_0_23_NEW_KEYS, **_MFLUX_0_24_NEW_KEYS, **_MFLUX_0_25_NEW_KEYS}
 
 
 @pytest.mark.parametrize(
@@ -190,10 +227,10 @@ _MFLUX_NEW_KEYS = {**_MFLUX_0_23_NEW_KEYS, **_MFLUX_0_24_NEW_KEYS}
     list(_MFLUX_NEW_KEYS.values()),
     ids=list(_MFLUX_NEW_KEYS),
 )
-def test_an_mflux_0_21_to_0_24_model_resolves_to_its_kernel_or_is_rejected(
+def test_an_mflux_0_21_to_0_25_model_resolves_to_its_kernel_or_is_rejected(
     model_name: str, aliases: list[str], expected: str | None
 ) -> None:
-    """What `LivePreviewCallback(flux=model)` decides for each model mflux 0.21 to 0.24 added,
+    """What `LivePreviewCallback(flux=model)` decides for each model mflux 0.21 to 0.25 added,
     from the config mflux builds for it. Catches: a family prefix widened so it claims a model
     with another latent (`Qwen/Qwen-Image` claiming `Qwen/Qwen-Image-2.1-Turbo`), which previews
     garbage instead of refusing before any weights load; or a binding narrowed so the 2511 edit
@@ -214,7 +251,7 @@ def test_an_mflux_0_21_to_0_24_model_resolves_to_its_kernel_or_is_rejected(
         for alias in aliases
     ],
 )
-def test_each_alias_of_an_mflux_0_21_to_0_24_model_resolves_alone(
+def test_each_alias_of_an_mflux_0_21_to_0_25_model_resolves_alone(
     key: str, alias: str, expected: str | None
 ) -> None:
     """A local checkout of one of these models carries a filesystem path as its name, so only
@@ -419,10 +456,10 @@ def test_registry_prefixes_and_aliases_are_disjoint_across_kernels() -> None:
                 assert not p1.startswith(p2), (p1, k1, p2, k2)
 
 
-# Every key of mflux's AVAILABLE_MODELS on the 0.24 floor -> the kernel that previews it, or
-# None. A key missing from this map (a model mflux added) is named in the walk's warning while
-# the resolver refuses it, and fails the walk only if some prefix or alias routes it to a
-# kernel; classify it here on purpose rather than leave it claimed or rejected by accident.
+# Every key of mflux's AVAILABLE_MODELS up to 0.25 -> the kernel that previews it, or None. A key
+# missing from this map (a model mflux added) is named in the walk's warning while the resolver
+# refuses it, and fails the walk only if some prefix or alias routes it to a kernel; classify it
+# here on purpose rather than leave it claimed or rejected by accident.
 _EXPECTED_BY_REGISTRY_KEY: dict[str, str | None] = {
     "dev": "taef1",
     "schnell": "taef1",
@@ -460,22 +497,33 @@ _EXPECTED_BY_REGISTRY_KEY: dict[str, str | None] = {
     "boogu-image-turbo": None,
     # Qwen-Image 2.1: new 64-channel VAE, no tiny decoder exists for it.
     "qwen-image-2.1": None,
-    # Classified in _MFLUX_0_23_NEW_KEYS and _MFLUX_0_24_NEW_KEYS above.
+    # Classified in _MFLUX_0_23_NEW_KEYS, _MFLUX_0_24_NEW_KEYS and _MFLUX_0_25_NEW_KEYS above.
     **{key: expected for key, (_, _, expected) in _MFLUX_NEW_KEYS.items()},
 }
-# Every key above exists on the 0.24 floor. A key mflux adds in a later release is dated here
+# A key not dated here exists on the 0.24 floor. A key mflux adds in a later release is dated
 # to that (major, minor), so the walk expects it from that release on and not before.
-_REGISTRY_KEY_INTRODUCED_IN: dict[str, tuple[int, int]] = {}
+_REGISTRY_KEY_INTRODUCED_IN: dict[str, tuple[int, int]] = {
+    "sensenova-u1.5": (0, 25),
+    "dreamlite": (0, 25),
+    "dreamlite-mobile": (0, 25),
+    "ideogram-4.6-dev": (0, 25),
+}
 # Aliases a later mflux appends to an entry the tables copy, dated the same way: an mflux older
 # than the date builds the entry without them.
-_REGISTRY_ALIAS_INTRODUCED_IN: dict[str, tuple[int, int]] = {}
+_REGISTRY_ALIAS_INTRODUCED_IN: dict[str, tuple[int, int]] = {
+    "fibo-2-0-dev": (0, 25),
+    "fibo-2-0-edit-turbo": (0, 25),
+    "qwen-image-2-1": (0, 25),
+    "qwen-image-2-1-turbo": (0, 25),
+    "qwen-image-2-1-controlnet-union": (0, 25),
+}
 
 
 # The newest mflux the tables were read from. On a newer mflux the entry guard
 # skips: an edited entry there is bookkeeping for the lock move, and the drift walk still
 # checks routing on every minor.
-# Moving it also moves the (0, 24) literal in test_the_entry_guard_skips_only_on_an_mflux_newer_than_recorded.
-_NEWEST_RECORDED_MFLUX_MINOR = (0, 24)
+# Moving it also moves the 0.25 literals in the two test_the_entry_guard_* tests and the skip text.
+_NEWEST_RECORDED_MFLUX_MINOR = (0, 25)
 
 
 def _entry_guard_skip_reason(installed: tuple[int, int]) -> str | None:
@@ -484,7 +532,7 @@ def _entry_guard_skip_reason(installed: tuple[int, int]) -> str | None:
         return None
     major, minor = installed
     return (
-        f"the registry tables were read from mflux up to 0.24; installed mflux "
+        f"the registry tables were read from mflux up to 0.25; installed mflux "
         f"{major}.{minor} is newer, so only the routing walk checks it"
     )
 
@@ -536,42 +584,52 @@ def _expected_registry_keys() -> set[str]:
 
 @pytest.mark.parametrize(
     ("installed", "demanded"),
-    [("0.24.9", False), ("0.25.0", True), ("0.26.0", True)],
+    [("0.25.9", False), ("0.26.0", True), ("0.27.0", True)],
 )
 def test_expected_registry_keys_follow_the_installed_mflux_version(
     monkeypatch: pytest.MonkeyPatch, installed: str, demanded: bool
 ) -> None:
-    """A stand-in key dated to mflux 0.25 is left out of the walk before 0.25 and demanded from
-    0.25 on, while every undated key is demanded on all of them. Catches: the date ignored (the
-    walk demands a newer key from the lock's 0.24 registry and fails), compared the wrong way
-    (`<` for `<=`: the key goes unchecked on the release that added it), or an undated key
-    dropped from the walk."""
+    """A stand-in key dated to mflux 0.26 is left out of the walk before 0.26 and demanded from
+    0.26 on, while every key the tables hold up to 0.25 is demanded on all of them. Catches: the
+    date ignored (the walk demands a newer key from an older registry and fails), compared the
+    wrong way (`<` for `<=`: the key goes unchecked on the release that added it), or an older
+    key dropped from the walk."""
     import importlib.metadata
 
+    recorded = set(_EXPECTED_BY_REGISTRY_KEY)
     monkeypatch.setitem(_EXPECTED_BY_REGISTRY_KEY, "acme-image-2", None)
-    monkeypatch.setitem(_REGISTRY_KEY_INTRODUCED_IN, "acme-image-2", (0, 25))
-    undated = set(_EXPECTED_BY_REGISTRY_KEY) - {"acme-image-2"}
+    monkeypatch.setitem(_REGISTRY_KEY_INTRODUCED_IN, "acme-image-2", (0, 26))
     monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
 
-    assert _expected_registry_keys() == undated | ({"acme-image-2"} if demanded else set())
+    assert _expected_registry_keys() == recorded | ({"acme-image-2"} if demanded else set())
 
 
-@pytest.mark.parametrize("installed", ["0.24.0", "0.25.0"])
+@pytest.mark.parametrize(
+    ("installed", "has_0_25_keys"),
+    [("0.24.0", False), ("0.25.0", True), ("0.26.0", True)],
+)
 def test_the_registry_walk_expects_each_new_key_from_its_mflux_release_on(
-    monkeypatch: pytest.MonkeyPatch, installed: str
+    monkeypatch: pytest.MonkeyPatch, installed: str, has_0_25_keys: bool
 ) -> None:
-    """The walk compares the installed registry with this map. Every key the tables classify
-    exists on the 0.24 floor, so the walk demands each of them there and on every later release.
-    A key mflux adds from 0.25 on gets its release in `_REGISTRY_KEY_INTRODUCED_IN` and is
-    demanded from that release on. Catches: a table key left out of the map, or dated after the
-    floor (the walk on the lock's mflux stops checking a key that release has). The kernel each
+    """The walk compares the installed registry with this map. The keys of the 0.23 and 0.24
+    tables exist on the 0.24 floor, so the walk demands each of them there and on every later
+    release; the four keys mflux 0.25 added are demanded from 0.25 on and not on the floor.
+    Catches: a table key left out of the map, a 0.25 key without its date (the walk fails on the
+    floor) or dated after 0.25 (the walk stops checking a key that release has). The kernel each
     table key expects is not compared with the map here: the map copies it from the tables, so
     that comparison could not fail. The resolver checks it, in the two parametrized tests over
     `_MFLUX_NEW_KEYS` above and in the registry walk below."""
     import importlib.metadata
 
+    # Literals, not the 0.25 table's keys: a key missing from that table must not move them.
+    added_in_0_25 = {"sensenova-u1.5", "dreamlite", "dreamlite-mobile", "ideogram-4.6-dev"}
+    on_the_floor = set(_MFLUX_0_23_NEW_KEYS) | set(_MFLUX_0_24_NEW_KEYS)
     monkeypatch.setattr(importlib.metadata, "version", lambda name: installed)
-    assert set(_MFLUX_NEW_KEYS) <= _expected_registry_keys()
+
+    demanded = _expected_registry_keys()
+
+    assert on_the_floor <= demanded
+    assert demanded & added_in_0_25 == (added_in_0_25 if has_0_25_keys else set())
 
 
 @pytest.mark.parametrize(
@@ -587,7 +645,7 @@ def test_a_row_lists_an_appended_alias_only_from_the_mflux_release_that_added_it
 ) -> None:
     """An alias a later mflux inserts into an entry the tables copy is dated in
     `_REGISTRY_ALIAS_INTRODUCED_IN` (here a stand-in dated to 0.25). Catches: the alias demanded
-    from an older registry (the entry guard below fails on the lock's mflux), dropped on its own
+    from an older registry (the entry guard below fails on the 0.24 floor), dropped on its own
     release and later (the guard stops seeing the real list), or the order changed while
     filtering."""
     monkeypatch.setitem(_REGISTRY_ALIAS_INTRODUCED_IN, "acme-v2", (0, 25))
@@ -596,18 +654,20 @@ def test_a_row_lists_an_appended_alias_only_from_the_mflux_release_that_added_it
 
 @pytest.mark.parametrize(
     ("installed", "skips"),
-    [((0, 24), False), ((0, 25), True), ((1, 0), True)],
+    [((0, 24), False), ((0, 25), False), ((0, 26), True), ((1, 0), True)],
 )
 def test_the_entry_guard_compares_up_to_the_newest_recorded_mflux_and_skips_beyond(
     installed: tuple[int, int], skips: bool
 ) -> None:
-    """The tables were read from mflux up to 0.24; a newer mflux may edit those entries
+    """The tables were read from mflux up to 0.25; a newer mflux may edit those entries
     without changing routing, which the drift walk checks on every minor. Catches: the guard
-    still comparing on 0.25 (the weekly newest-mflux job red for bookkeeping), or skipping on
-    0.24 itself (the lock's mflux no longer checked)."""
+    still comparing on 0.26 (the weekly newest-mflux job red for bookkeeping), skipping on 0.25
+    itself or on the 0.24 floor (a recorded mflux no longer checked), or a reason that names
+    another minor as the newest recorded one."""
     reason = _entry_guard_skip_reason(installed)
     if skips:
         assert reason is not None
+        assert "read from mflux up to 0.25;" in reason
         assert f"installed mflux {installed[0]}.{installed[1]}" in reason
     else:
         assert reason is None
@@ -615,51 +675,53 @@ def test_the_entry_guard_compares_up_to_the_newest_recorded_mflux_and_skips_beyo
 
 @pytest.mark.parametrize(
     "faked_version",
-    [None, "0.25.0"],
-    ids=["installed-mflux-compares", "faked-0.25-skips"],
+    [None, "0.26.0"],
+    ids=["installed-mflux-compares", "faked-0.26-skips"],
 )
 def test_the_entry_guard_skips_only_on_an_mflux_newer_than_recorded(
     monkeypatch: pytest.MonkeyPatch, faked_version: str | None
 ) -> None:
     """The real guard against the installed registry. The compare case runs under the real
-    installed version, never a faked one: a faked 0.24 over a newer registry compares tables
-    that registry may have edited. It runs only
-    when the installed mflux is 0.24, the newest minor the tables were read from, and there a
-    skip fails it. The faked 0.25 case only skips, so it holds on any registry.
-    Catches: the guard skipping on 0.24 itself (the lock's mflux no longer checked, e.g. `<`
-    for `<=` in the skip helper or the recorded minor set to 0.23), or the skip helper not
-    wired into the guard (a 0.25 registry compared anyway)."""
+    installed version, never a faked one: a faked 0.25 over a newer registry compares tables
+    that registry may have edited. It runs on every installed mflux up to 0.25, the newest minor
+    the tables were read from, and there a skip fails it. The faked 0.26 case only skips, so it
+    holds on any registry. Catches: the guard skipping on a recorded mflux (the recorded minor
+    set below the installed one, or `<` for `<=` in the skip helper when 0.25 is installed), or
+    the skip helper not wired into the guard (a 0.26 registry compared anyway)."""
     import importlib.metadata
 
     pytest.importorskip("mflux.models.common.config.model_config")
     if faked_version is None:
-        installed = _installed_mflux_minor()
+        major, minor = _installed_mflux_minor()
         # A literal, not _NEWEST_RECORDED_MFLUX_MINOR: a wrong recorded minor must not move it.
-        if installed != (0, 24):
+        if (major, minor) > (0, 25):
             pytest.skip(
-                f"the entry guard compares only on mflux 0.24, the newest minor the tables "
-                f"were read from; installed mflux is {installed[0]}.{installed[1]}"
+                f"the entry guard compares only up to mflux 0.25, the newest minor the tables "
+                f"were read from; installed mflux is {major}.{minor}"
             )
-        # A skip here would only skip this test too; on the recorded minor it is the bug.
+        # A skip here would only skip this test too; on a recorded minor it is the bug.
         try:
-            test_the_0_21_to_0_24_tables_match_the_installed_mflux_registry_entry_for_entry()
+            test_the_0_21_to_0_25_tables_match_the_installed_mflux_registry_entry_for_entry()
         except pytest.skip.Exception as skipped:
-            pytest.fail(f"the entry guard skipped on the installed mflux 0.24: {skipped}")
+            pytest.fail(
+                f"the entry guard skipped on the installed mflux {major}.{minor}: {skipped}"
+            )
     else:
         monkeypatch.setattr(importlib.metadata, "version", lambda name: faked_version)
-        with pytest.raises(pytest.skip.Exception, match=r"installed mflux 0\.25 is newer"):
-            test_the_0_21_to_0_24_tables_match_the_installed_mflux_registry_entry_for_entry()
+        with pytest.raises(pytest.skip.Exception, match=r"installed mflux 0\.26 is newer"):
+            test_the_0_21_to_0_25_tables_match_the_installed_mflux_registry_entry_for_entry()
 
 
-def test_the_0_21_to_0_24_tables_match_the_installed_mflux_registry_entry_for_entry() -> None:
+def test_the_0_21_to_0_25_tables_match_the_installed_mflux_registry_entry_for_entry() -> None:
     """The tables above claim to copy mflux's registry. For every key the installed mflux
     already has, its `model_name`, alias list (order included, the key-named alias first, minus
     aliases a later mflux appended) and `base_model` must equal the installed `AVAILABLE_MODELS`
-    entry, so the alias tests exercise the strings mflux really builds. Catches: an alias
-    dropped or reordered in a table (the key-named alias was missing from six rows), or a
-    model_name typo. Keys dated after the installed mflux are not checked. This guard is
-    bookkeeping, not routing, so it skips on an mflux newer than the tables (0.24); the routing
-    walk below covers every minor."""
+    entry, so the alias tests exercise the strings mflux really builds. Each dated alias must
+    also be registered on the installed mflux exactly when its date says so, which covers the
+    one on a sampled row. Catches: an alias dropped or reordered in a table (the key-named alias
+    was missing from six rows), a model_name typo, or an alias with a wrong date. Keys dated
+    after the installed mflux are not checked. This guard is bookkeeping, not routing, so it
+    skips on an mflux newer than the tables (0.25); the routing walk below covers every minor."""
     mflux_config = pytest.importorskip("mflux.models.common.config.model_config")
     installed = _installed_mflux_minor()
     skip_reason = _entry_guard_skip_reason(installed)
@@ -678,6 +740,14 @@ def test_the_0_21_to_0_24_tables_match_the_installed_mflux_registry_entry_for_en
         elif (entry.model_name, list(entry.aliases), entry.base_model) != expected:
             mismatches.append((key, entry.model_name, list(entry.aliases), entry.base_model))
     assert mismatches == []
+
+    registered = {a for entry in mflux_config.AVAILABLE_MODELS.values() for a in entry.aliases}
+    misdated = [
+        alias
+        for alias, since in _REGISTRY_ALIAS_INTRODUCED_IN.items()
+        if (alias in registered) != (since <= installed)
+    ]
+    assert misdated == []
 
 
 # Alias strings kept from releases before mflux registered its own; not in AVAILABLE_MODELS.
