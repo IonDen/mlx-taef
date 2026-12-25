@@ -4,13 +4,20 @@ The model-loading workers are exercised by the real run; these tests pin the thr
 silent mistake would corrupt the A/B itself: the domain switch, the resume logic, and the verdict.
 """
 
+import hashlib
 import json
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import mlx.core as mx
 import numpy as np
 import pytest
+
+# A clean checkout. A unit is reused only when its git state is known, so every test that expects
+# a reuse has to say what that state is.
+_ENV_A = {"git_commit": "aaaa1111", "git_dirty": False, "mflux": "0.24.0", "mlx": "0.31.0"}
+# The digest a unit result records when its image file holds the bytes `png`.
+_PNG_SHA256 = hashlib.sha256(b"png").hexdigest()
 
 
 def _packed_and_stats() -> tuple[mx.array, mx.array, mx.array]:
@@ -43,12 +50,13 @@ def test_pending_units_skips_ok_results_and_retries_failed_or_missing(tmp_path: 
     """Catches: a resume that re-runs finished units, or trusts a failed unit's file."""
     import scripts.ab_taef2_bn_domain as ab
 
-    ok = {"status": "ok", "latent_sha256": "aaaa"}
+    ok = {"status": "ok", "latent_sha256": "aaaa", "environment": _ENV_A}
+    ok["image_sha256"] = _PNG_SHA256
     failed = {"status": "failed", "latent_sha256": "aaaa"}
     ab._unit_result_path(tmp_path, "lat", "vanilla_vae").write_text(json.dumps(ok))
     ab._unit_image_path(tmp_path, "lat", "vanilla_vae").write_bytes(b"png")
     ab._unit_result_path(tmp_path, "lat", "bn_inverse").write_text(json.dumps(failed))
-    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current={}) == [
+    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current=_ENV_A) == [
         "bn_inverse",
         "identity",
     ]
@@ -90,11 +98,14 @@ def test_pending_units_reruns_results_that_belong_to_a_different_latent(tmp_path
 
     for condition in ab.CONDITIONS:
         ab._unit_result_path(tmp_path, "lat", condition).write_text(
-            json.dumps({"status": "ok", "latent_sha256": "aaaa"})
+            json.dumps(
+                {"status": "ok", "latent_sha256": "aaaa", "environment": _ENV_A}
+                | {"image_sha256": _PNG_SHA256}
+            )
         )
         ab._unit_image_path(tmp_path, "lat", condition).write_bytes(b"png")
-    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current={}) == []
-    assert ab._pending_units(tmp_path, "lat", latent_sha256="bbbb", current={}) == list(
+    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current=_ENV_A) == []
+    assert ab._pending_units(tmp_path, "lat", latent_sha256="bbbb", current=_ENV_A) == list(
         ab.CONDITIONS
     )
 
@@ -229,13 +240,27 @@ def test_pending_units_treats_a_truncated_result_file_as_pending(tmp_path: Path)
     import scripts.ab_taef2_bn_domain as ab
 
     ab._unit_result_path(tmp_path, "lat", "vanilla_vae").write_text('{"status": "o')
-    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current={}) == list(
+    assert ab._pending_units(tmp_path, "lat", latent_sha256="aaaa", current=_ENV_A) == list(
         ab.CONDITIONS
     )
 
 
-def _fake_worker_factory(fail_on: str | None):
-    """A stand-in for the model-loading worker subprocess: writes a tiny PNG + an ok result."""
+def _latent_bytes(tail: bytes) -> bytes:
+    """A safetensors file with an empty header, so no capture metadata (read as FLUX.2 Klein),
+    then `tail`, which tells one latent from another."""
+    return (2).to_bytes(8, "little") + b"{}" + tail
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fake_worker_factory(fail_on: str | None, *, reference_shade: int | None = None):
+    """A stand-in for the model-loading worker subprocess: writes a tiny PNG + an ok result.
+
+    Like the real worker, every result records its image's digest, and the full-VAE unit names its
+    reference: the one `--reference-quantize` asks for (default 4 bits) of a latent without capture
+    metadata. That unit's image is grey 120 at 4 bits and 124 at bf16, or `reference_shade`."""
     import subprocess
 
     import scripts.ab_taef2_bn_domain as ab
@@ -248,20 +273,27 @@ def _fake_worker_factory(fail_on: str | None):
         if condition == fail_on:
             return subprocess.CompletedProcess(cmd, 70)
         out_dir.mkdir(parents=True, exist_ok=True)
-        shade = {"vanilla_vae": 120, "bn_inverse": 60, "identity": 118}[condition]
+        bf16 = "--reference-quantize" in cmd and "bf16" in cmd
+        shade = {"vanilla_vae": 124 if bf16 else 120, "bn_inverse": 60, "identity": 118}[condition]
+        if condition == "vanilla_vae" and reference_shade is not None:
+            shade = reference_shade
         Image.new("RGB", (16, 16), (shade, shade, shade)).save(
             ab._unit_image_path(out_dir, latent.stem, condition)
         )
-        ab._unit_result_path(out_dir, latent.stem, condition).write_text(
-            json.dumps(
-                {
-                    "status": "ok",
-                    "condition": condition,
-                    "latent_sha256": ab._sha256(latent),
-                    "environment": ab._environment(),
-                }
-            )
-        )
+        result: dict[str, object] = {
+            "status": "ok",
+            "condition": condition,
+            "latent_sha256": ab._sha256(latent),
+            "image_sha256": _file_sha256(ab._unit_image_path(out_dir, latent.stem, condition)),
+            "environment": ab._environment(),
+        }
+        if condition == "vanilla_vae":
+            result["reference"] = {
+                "family": "flux2-klein",
+                "quantize": None if bf16 else 4,
+                "source": "vae-only" if bf16 else "full-model",
+            }
+        ab._unit_result_path(out_dir, latent.stem, condition).write_text(json.dumps(result))
         return subprocess.CompletedProcess(cmd, 0)
 
     return _run
@@ -271,9 +303,9 @@ def _orchestrate(tmp_path: Path, monkeypatch, latent_bytes: bytes, fail_on: str 
     import scripts.ab_taef2_bn_domain as ab
 
     latent = tmp_path / "lat.safetensors"
-    latent.write_bytes(latent_bytes)
+    latent.write_bytes(_latent_bytes(latent_bytes))
     monkeypatch.setattr(ab.subprocess, "run", _fake_worker_factory(fail_on))
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     return ab.main(["--latent", str(latent), "--out-dir", str(tmp_path / "out"), "--no-lpips"])
 
 
@@ -337,7 +369,7 @@ def test_the_orchestrator_stops_at_the_first_failed_unit(tmp_path: Path, monkeyp
     latent = tmp_path / "lat.safetensors"
     latent.write_bytes(b"a latent")
     monkeypatch.setattr(ab.subprocess, "run", _recording)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     out = tmp_path / "out"
 
     assert ab.main(["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]) == 1
@@ -346,7 +378,7 @@ def test_the_orchestrator_stops_at_the_first_failed_unit(tmp_path: Path, monkeyp
     assert list(out.glob("*.report.json")) == []
     staged = json.loads(
         ab._unit_result_path(
-            ab._staging_dir(out, ab._sha256(latent)), "lat", "bn_inverse"
+            ab._staging_dir(out, "lat", ab._sha256(latent)), "lat", "bn_inverse"
         ).read_text()
     )
     assert staged["status"] == "failed"
@@ -390,14 +422,14 @@ def test_an_interrupted_publish_is_never_mistaken_for_a_complete_result(
     monkeypatch.setattr(Path, "replace", real_replace)
 
     out, latent = tmp_path / "out", tmp_path / "lat.safetensors"
-    assert not ab._is_published(out, "lat", ab._sha256(latent), current={})
+    assert not ab._is_published(out, "lat", ab._sha256(latent), current=_ENV_A)
 
     # The next run finishes the job without loading a single model again.
     launched: list[str] = []
     monkeypatch.setattr(ab.subprocess, "run", lambda cmd, **kw: launched.append("x"))
     assert ab.main(["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]) == 0
     assert launched == []
-    assert ab._is_published(out, "lat", ab._sha256(latent), current={})
+    assert ab._is_published(out, "lat", ab._sha256(latent), current=_ENV_A)
     assert sorted(p.name for p in out.iterdir()) == sorted(
         [f"lat.{c}.{ext}" for c in ab.CONDITIONS for ext in ("json", "png")] + ["lat.report.json"]
     )
@@ -421,6 +453,324 @@ def test_a_result_with_a_missing_image_is_measured_again(tmp_path: Path, monkeyp
     assert ab.main(["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]) == 0
     assert launched == ["vanilla_vae"]
     assert ab._unit_image_path(out, "lat", "vanilla_vae").exists()
+
+
+# ---------------------------------------------------------------------------
+# An image, a unit result and a report are only ever used together
+# ---------------------------------------------------------------------------
+
+
+def test_a_unit_result_records_the_digest_of_the_image_it_wrote(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Catches: a result that does not say which image file it belongs to."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    _run_reference_worker(monkeypatch, tmp_path, _save_latent(tmp_path / "lat.safetensors", None))
+
+    result = json.loads(ab._unit_result_path(tmp_path / "out", "lat", "vanilla_vae").read_text())
+    assert result["image_sha256"] == _PNG_SHA256
+
+
+@pytest.mark.parametrize("recorded", [None, "c" * 64], ids=["no-digest", "another-image"])
+def test_a_unit_is_not_reused_with_an_image_it_did_not_record(
+    tmp_path: Path, recorded: str | None
+) -> None:
+    """Catches: an image left by another run, or one no digest vouches for, reused as this
+    result's image; and a reason that does not say it was the image."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    result = {"status": "ok", "latent_sha256": "aaaa", "environment": _ENV_A}
+    if recorded is not None:
+        result["image_sha256"] = recorded
+    ab._unit_result_path(tmp_path, "lat", "identity").write_text(json.dumps(result))
+    ab._unit_image_path(tmp_path, "lat", "identity").write_bytes(b"png")
+
+    reason = ab._rerun_reason(tmp_path, "lat", "identity", latent_sha256="aaaa", current=_ENV_A)
+
+    assert reason == f"image sha256 {recorded or 'unrecorded'} -> {_PNG_SHA256}"
+
+
+def _interrupted_publish(monkeypatch, argv: list[str], *, moves: int) -> None:
+    """`ab.main(argv)` with Ctrl-C in its publish step after `moves` file moves; the seventh and
+    last move is the report's, so 7 stops before the empty staging folder is removed."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    real_replace = Path.replace
+    done: list[str] = []
+
+    def _replace(self: Path, target: Path) -> Path:
+        if len(done) == moves:
+            raise KeyboardInterrupt
+        done.append(self.name)
+        return real_replace(self, target)
+
+    def _rmdir(self: Path) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "replace", _replace)
+        patched.setattr(Path, "rmdir", _rmdir)
+        with pytest.raises(KeyboardInterrupt):
+            ab.main(argv)
+    assert len(done) == moves
+
+
+@pytest.mark.parametrize("moves", range(8))
+@pytest.mark.parametrize(
+    ("asked", "quantize", "grey", "mae"),
+    [
+        (["--reference-quantize", "bf16"], None, 124, {"bn_inverse": 64.0, "identity": 6.0}),
+        (["--reference-quantize", "4"], 4, 120, {"bn_inverse": 60.0, "identity": 2.0}),
+    ],
+    ids=["new", "old"],
+)
+def test_an_interrupted_publish_over_an_older_result_never_mixes_the_two(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    asked: list[str],
+    quantize: int | None,
+    grey: int,
+    mae: dict[str, float],
+    moves: int,
+) -> None:
+    """Catches: Ctrl-C while a bf16 result replaces a 4-bit one of the same latent, after which a
+    run prints the scores of the other precision, or keeps its image or its unit result."""
+    import scripts.ab_taef2_bn_domain as ab
+    from PIL import Image
+
+    latent, out = tmp_path / "lat.safetensors", tmp_path / "out"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
+    monkeypatch.setattr(ab.subprocess, "run", _fake_worker_factory(None))
+    assert ab.main([*argv, "--reference-quantize", "4"]) == 0
+    _interrupted_publish(monkeypatch, [*argv, "--reference-quantize", "bf16"], moves=moves)
+    launched, run = _launch_recorder()
+    monkeypatch.setattr(ab.subprocess, "run", run)
+    capsys.readouterr()
+
+    assert ab.main([*argv, *asked]) == 0
+
+    printed = capsys.readouterr().out
+    scores = json.loads(printed[printed.index("{\n") : printed.index("\n}\n") + 2])["scores"]
+    assert {condition: entry["mae_255"] for condition, entry in scores.items()} == mae
+    report = json.loads((out / "lat.report.json").read_text())
+    assert report["scores"] == scores
+    assert report["units"]["vanilla_vae"]["reference"]["quantize"] == quantize
+    with Image.open(ab._unit_image_path(out, "lat", "vanilla_vae")) as image:
+        assert image.getpixel((0, 0)) == (grey, grey, grey)
+    for condition in ("vanilla_vae", "bn_inverse", "identity"):
+        unit = json.loads(ab._unit_result_path(out, "lat", condition).read_text())
+        assert unit == report["units"][condition]
+        assert unit["image_sha256"] == _file_sha256(ab._unit_image_path(out, "lat", condition))
+    # The 4-bit reference is decoded again only once its image (the third move) is overwritten.
+    redone = [("lat", "vanilla_vae")] if quantize == 4 and moves >= 3 else []
+    assert launched == redone
+
+
+@pytest.mark.parametrize(
+    ("latent_bytes", "flags", "grey"),
+    [(b"a latent", ["--reference-quantize", "bf16"], 124), (b"another latent", [], 130)],
+    ids=["other-precision", "other-latent"],
+)
+def test_a_staged_result_is_not_completed_with_the_image_of_another_run(
+    tmp_path: Path, monkeypatch, latent_bytes: bytes, flags: list[str], grey: int
+) -> None:
+    """Catches: a staged result whose image is gone given the published image of the same name,
+    which another precision or another latent made."""
+    import scripts.ab_taef2_bn_domain as ab
+    from PIL import Image
+
+    out = tmp_path / "out"
+    assert _orchestrate(tmp_path, monkeypatch, b"a latent", fail_on=None) == 0
+    latent = tmp_path / "lat.safetensors"
+    latent.write_bytes(_latent_bytes(latent_bytes))
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips", *flags]
+    monkeypatch.setattr(ab.subprocess, "run", _fake_worker_factory(None, reference_shade=grey))
+    _interrupted_publish(monkeypatch, argv, moves=0)
+    staging = ab._staging_dir(out, "lat", ab._sha256(latent))
+    ab._unit_image_path(staging, "lat", "vanilla_vae").unlink()
+
+    launched: list[str] = []
+    fake = _fake_worker_factory(None, reference_shade=grey)
+    monkeypatch.setattr(
+        ab.subprocess,
+        "run",
+        lambda cmd, **kw: launched.append(cmd[cmd.index("--worker") + 1]) or fake(cmd),
+    )
+    assert ab.main(argv) == 0
+
+    assert launched == ["vanilla_vae"]
+    with Image.open(ab._unit_image_path(out, "lat", "vanilla_vae")) as image:
+        assert image.getpixel((0, 0)) == (grey, grey, grey)
+    report = json.loads((out / "lat.report.json").read_text())
+    assert report["rerun"] == {"vanilla_vae": "image missing"}
+
+
+def test_a_latent_with_the_same_bytes_never_publishes_what_another_one_staged(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Catches: one staging folder for two latent files with the same bytes, so that publishing
+    the second also moves the report and unit results an interrupted run of the first left there."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    out = tmp_path / "out"
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.safetensors").write_bytes(_latent_bytes(b"the same latent"))
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
+    monkeypatch.setattr(ab.subprocess, "run", _fake_worker_factory(None))
+    options = ["--out-dir", str(out), "--no-lpips"]
+    # Three moves: the images of `a` are published, its unit results and its report are not.
+    _interrupted_publish(
+        monkeypatch, ["--latent", str(tmp_path / "a.safetensors"), *options], moves=3
+    )
+
+    def _files_of_a() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in out.rglob("a.*")}
+
+    before = _files_of_a()
+    assert sorted(path.name for path in before if path.parent != out) == [
+        "a.bn_inverse.json",
+        "a.identity.json",
+        "a.report.json",
+        "a.vanilla_vae.json",
+    ]
+
+    assert ab.main(["--latent", str(tmp_path / "b.safetensors"), *options]) == 0
+
+    assert _files_of_a() == before
+    assert sorted(path.name for path in out.glob("b.*")) == [
+        "b.bn_inverse.json",
+        "b.bn_inverse.png",
+        "b.identity.json",
+        "b.identity.png",
+        "b.report.json",
+        "b.vanilla_vae.json",
+        "b.vanilla_vae.png",
+    ]
+
+
+def _refuse_to_read(monkeypatch, refused: Path) -> None:
+    """Reading `refused` raises PermissionError; every other file reads as usual."""
+    real_read_bytes = Path.read_bytes
+
+    def _read_bytes(self: Path) -> bytes:
+        if self == refused:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+
+
+def test_an_unreadable_image_costs_its_unit_and_not_the_next_latent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Catches: the error of one published image that cannot be read ending the whole call, so
+    its unit is not measured again and the second latent never runs."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    klein, flux3 = _two_latents(tmp_path)
+    out = tmp_path / "out"
+    options = ["--out-dir", str(out), "--no-lpips"]
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
+    monkeypatch.setattr(ab.subprocess, "run", _fake_worker_factory(None))
+    assert ab.main(["--latent", str(klein), *options]) == 0
+    launched, run = _launch_recorder()
+    monkeypatch.setattr(ab.subprocess, "run", run)
+
+    with monkeypatch.context() as patched:
+        _refuse_to_read(patched, ab._unit_image_path(out, "klein", "identity"))
+        assert ab.main(["--latent", str(klein), "--latent", str(flux3), *options]) == 0
+
+    assert launched == [
+        ("klein", "identity"),
+        ("flux3", "vanilla_vae"),
+        ("flux3", "bn_inverse"),
+        ("flux3", "identity"),
+    ]
+    report = json.loads((out / "klein.report.json").read_text())
+    assert report["rerun"] == {"identity": "image unreadable"}
+    for latent in (klein, flux3):
+        assert ab._is_published(out, latent.stem, ab._sha256(latent), current=_ENV_A)
+
+
+@pytest.mark.parametrize("recorded", [{}, {"image_sha256": _PNG_SHA256}], ids=["no-digest", "own"])
+def test_an_unreadable_published_image_is_never_copied_to_a_staged_result(
+    tmp_path: Path, monkeypatch, recorded: dict[str, str]
+) -> None:
+    """Catches: recovery that stops on a published image it cannot read, or that takes "no digest
+    recorded" and "no digest readable" for the same digest and copies the image."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    staging, out = tmp_path / "staging", tmp_path / "out"
+    staging.mkdir()
+    out.mkdir()
+    ab._unit_result_path(staging, "lat", "identity").write_text(
+        json.dumps({"status": "ok", "latent_sha256": "aaaa", "environment": _ENV_A, **recorded})
+    )
+    published = ab._unit_image_path(out, "lat", "identity")
+    published.write_bytes(b"png")
+    _refuse_to_read(monkeypatch, published)
+
+    rerun = ab._recover_into_staging(staging, out, "lat", "aaaa", current=_ENV_A)
+
+    assert not ab._unit_image_path(staging, "lat", "identity").exists()
+    assert rerun == {"identity": "image missing"}
+
+
+def test_an_unreadable_staged_image_gives_way_to_a_good_published_unit(tmp_path: Path) -> None:
+    """Catches: recovery that opens the unreadable staged image to write over it, and fails."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    staging, out = tmp_path / "staging", tmp_path / "out"
+    unit = {"status": "ok", "latent_sha256": "aaaa", "environment": _ENV_A}
+    for folder in (staging, out):
+        folder.mkdir()
+        ab._unit_result_path(folder, "lat", "identity").write_text(
+            json.dumps({**unit, "image_sha256": _PNG_SHA256})
+        )
+        ab._unit_image_path(folder, "lat", "identity").write_bytes(b"png")
+    staged = ab._unit_image_path(staging, "lat", "identity")
+    staged.chmod(0)
+
+    assert ab._recover_into_staging(staging, out, "lat", "aaaa", current=_ENV_A) == {}
+
+    assert staged.read_bytes() == b"png"
+
+
+def test_a_worker_replaces_an_image_that_cannot_be_opened(tmp_path: Path) -> None:
+    """Catches: a unit that is measured again but cannot save, because it opens the unreadable
+    image it is meant to replace; every later run would fail in the same place."""
+    import scripts.ab_taef2_bn_domain as ab
+    from PIL import Image
+
+    target = tmp_path / "lat.identity.png"
+    target.write_bytes(b"old")
+    target.chmod(0)
+
+    ab._save_png(np.full((1, 8, 8, 3), 7, dtype=np.uint8), target)
+
+    with Image.open(target) as image:
+        assert image.getpixel((0, 0)) == (7, 7, 7)
+
+
+def test_a_latent_that_cannot_be_read_still_stops_the_run(tmp_path: Path, monkeypatch) -> None:
+    """Catches: the tolerance for an unreadable image also hiding an unreadable latent file."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    latent = tmp_path / "lat.safetensors"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    launched, run = _launch_recorder()
+    monkeypatch.setattr(ab.subprocess, "run", run)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
+    _refuse_to_read(monkeypatch, latent)
+
+    with pytest.raises(PermissionError):
+        ab.main(["--latent", str(latent), "--out-dir", str(tmp_path / "out"), "--no-lpips"])
+
+    assert launched == []
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +906,7 @@ def _run_reference_worker(
     recorder = _ReferenceRecorder()
     monkeypatch.setattr(rs, "_install_live_watchdog", lambda *a, **kw: _FakeWatchdog())
     monkeypatch.setattr(ab, "_install_worker_limits", lambda condition: 7)
-    monkeypatch.setattr(ab, "_environment", lambda: {"fake": "environment"})
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     monkeypatch.setattr(bench, "_prep_full_vae_flux2", recorder.flux2)
     monkeypatch.setattr(bench, "_prep_full_vae_flux3", recorder.flux3)
     monkeypatch.setattr(ab, "_save_png", lambda image, target: target.write_bytes(b"png"))
@@ -692,15 +1042,19 @@ def test_an_unknown_family_stops_the_reference_before_any_model_is_built(
 
 
 _REV_PARSE = ("rev-parse", "HEAD")
+_TOP_LEVEL = ("rev-parse", "--show-toplevel")
 # The dirty check must be scoped to the source paths: the harnesses rewrite tracked files under
-# `_artifacts/` while they run, and `-z` keeps paths unquoted with renames as two fields.
-_STATUS = ("status", "--porcelain", "-z", "--", "src", "scripts", "pyproject.toml", "uv.lock")
+# `_artifacts/` while they run, `-z` keeps paths unquoted with renames as two fields, and the
+# untracked option overrides `status.showUntrackedFiles` in the user's git config.
+_STATUS_OPTIONS = ("--porcelain", "-z", "--untracked-files=normal")
+_SOURCE_PATHS = ("src", "scripts", "pyproject.toml", "uv.lock")
+_STATUS = ("status", *_STATUS_OPTIONS, "--", *_SOURCE_PATHS)
 
 
 def _fake_git(rev_parse: str | None, status: str | None):
     """A stand-in for run_showcase._git_stdout that answers only the exact argv it expects; any
     other git call (a dropped pathspec, a missing `-z`) fails the test."""
-    outputs = {_REV_PARSE: rev_parse, _STATUS: status}
+    outputs = {_REV_PARSE: rev_parse, _STATUS: status, _TOP_LEVEL: None}
 
     def _git_stdout(*argv: str) -> str | None:
         assert argv in outputs, f"unexpected git call: {argv}"
@@ -794,7 +1148,7 @@ def test_every_unit_result_carries_the_environment_and_latent_metadata(
     _run_reference_worker(monkeypatch, tmp_path, latent)
 
     result = json.loads(ab._unit_result_path(tmp_path / "out", "f3", "vanilla_vae").read_text())
-    assert result["environment"] == {"fake": "environment"}
+    assert result["environment"] == _ENV_A
     assert result["latent_metadata"] == {"family": "flux3-image-klein", "num_steps": "16"}
     # The resume reads what the worker wrote: a key renamed on one side re-runs every unit.
     assert (
@@ -803,7 +1157,7 @@ def test_every_unit_result_carries_the_environment_and_latent_metadata(
             "f3",
             "vanilla_vae",
             latent_sha256=ab._sha256(latent),
-            current={"fake": "environment"},
+            current=_ENV_A,
         )
         is None
     )
@@ -824,7 +1178,7 @@ def test_a_failed_unit_stub_carries_the_environment(tmp_path: Path, monkeypatch)
 
     staged = json.loads(
         ab._unit_result_path(
-            ab._staging_dir(out, ab._sha256(latent)), "lat", "vanilla_vae"
+            ab._staging_dir(out, "lat", ab._sha256(latent)), "lat", "vanilla_vae"
         ).read_text()
     )
     assert staged["status"] == "failed"
@@ -850,8 +1204,8 @@ def _launch_recorder(fail_on: tuple[str, str] | None = None):
 
 def _two_latents(tmp_path: Path) -> tuple[Path, Path]:
     klein, flux3 = tmp_path / "klein.safetensors", tmp_path / "flux3.safetensors"
-    klein.write_bytes(b"flux2 klein latent")
-    flux3.write_bytes(b"flux3 latent")
+    klein.write_bytes(_latent_bytes(b"flux2 klein latent"))
+    flux3.write_bytes(_latent_bytes(b"flux3 latent"))
     return klein, flux3
 
 
@@ -865,7 +1219,7 @@ def test_several_latents_run_one_worker_per_latent_and_condition_and_publish_eac
     klein, flux3 = _two_latents(tmp_path)
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     out = tmp_path / "out"
 
     argv = ["--latent", str(klein), "--latent", str(flux3), "--out-dir", str(out), "--no-lpips"]
@@ -895,7 +1249,7 @@ def test_a_multi_latent_rerun_skips_finished_units_and_redoes_only_the_missing_o
     klein, flux3 = _two_latents(tmp_path)
     _, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     out = tmp_path / "out"
     argv = ["--latent", str(klein), "--latent", str(flux3), "--out-dir", str(out), "--no-lpips"]
     assert ab.main(argv) == 0
@@ -921,7 +1275,7 @@ def test_a_failed_latent_stops_its_own_units_while_the_other_latent_is_still_sco
     klein, flux3 = _two_latents(tmp_path)
     launched, run = _launch_recorder(fail_on=("klein", "bn_inverse"))
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     out = tmp_path / "out"
 
     argv = ["--latent", str(klein), "--latent", str(flux3), "--out-dir", str(out), "--no-lpips"]
@@ -935,7 +1289,7 @@ def test_a_failed_latent_stops_its_own_units_while_the_other_latent_is_still_sco
         ("flux3", "identity"),
     ]
     assert not (out / "klein.report.json").exists()
-    assert ab._is_published(out, "flux3", ab._sha256(flux3), current={})
+    assert ab._is_published(out, "flux3", ab._sha256(flux3), current=_ENV_A)
 
 
 def test_two_latents_with_the_same_stem_are_refused_before_any_worker_starts(
@@ -952,7 +1306,7 @@ def test_two_latents_with_the_same_stem_are_refused_before_any_worker_starts(
     second.write_bytes(b"two")
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
 
     with pytest.raises(SystemExit):
         ab.main(
@@ -990,8 +1344,6 @@ def test_a_worker_started_by_the_orchestrator_receives_its_one_latent_as_a_path(
 # ---------------------------------------------------------------------------
 # Resume only what still describes this code; records say exactly what ran
 # ---------------------------------------------------------------------------
-
-_ENV_A = {"git_commit": "aaaa1111", "mflux": "0.24.0", "mlx": "0.31.0"}
 
 
 @pytest.mark.parametrize(
@@ -1064,7 +1416,7 @@ def test_recover_keeps_a_stale_staged_image_instead_of_the_published_one(tmp_pat
 
     sha = "a" * 64
     out = tmp_path / "out"
-    staging = ab._staging_dir(out, sha)
+    staging = ab._staging_dir(out, "lat", sha)
     staging.mkdir(parents=True)
     ab._unit_result_path(staging, "lat", "vanilla_vae").write_text(
         json.dumps({"status": "ok", "latent_sha256": sha, "environment": dict(_ENV_A)})
@@ -1135,10 +1487,14 @@ def test_a_published_result_without_commit_or_versions_is_measured_again(
     out.mkdir()
     sha = ab._sha256(latent)
     for condition in ab.CONDITIONS:
+        image = ab._unit_image_path(out, "lat", condition)
+        Image.new("RGB", (16, 16), (90, 90, 90)).save(image)
         ab._unit_result_path(out, "lat", condition).write_text(
-            json.dumps({"status": "ok", "condition": condition, "latent_sha256": sha})
+            json.dumps(
+                {"status": "ok", "condition": condition, "latent_sha256": sha}
+                | {"image_sha256": _file_sha256(image)}
+            )
         )
-        Image.new("RGB", (16, 16), (90, 90, 90)).save(ab._unit_image_path(out, "lat", condition))
     (out / "lat.report.json").write_text(
         json.dumps({"latent_sha256": sha, "scores": {}, "verdict": {"winner": "identity"}})
     )
@@ -1165,7 +1521,7 @@ def test_reference_quantize_is_forwarded_to_the_reference_worker(
     cmds: list[list[str]] = []
     ok = _fake_worker_factory(None)
     monkeypatch.setattr(ab.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or ok(cmd))
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     argv = ["--latent", str(latent), "--out-dir", str(tmp_path / "out"), "--no-lpips"]
 
     assert ab.main([*argv, "--reference-quantize", "bf16"]) == 0
@@ -1182,7 +1538,7 @@ def test_reference_quantize_accepts_only_4_8_or_bf16(tmp_path: Path, monkeypatch
     latent.write_bytes(b"a latent")
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     argv = ["--latent", str(latent), "--out-dir", str(tmp_path / "o"), "--no-lpips"]
 
     with pytest.raises(SystemExit):
@@ -1210,7 +1566,7 @@ def test_metadata_without_a_family_leaves_a_failed_stub_and_exit_1(
 
     monkeypatch.setattr(rs, "_install_live_watchdog", lambda *a, **kw: _FakeWatchdog())
     monkeypatch.setattr(ab, "_install_worker_limits", lambda condition: 7)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
 
     from mlx_taef.errors import TaefError
 
@@ -1230,7 +1586,7 @@ def test_metadata_without_a_family_leaves_a_failed_stub_and_exit_1(
 
     assert ab.main(["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]) == 1
 
-    staging = ab._staging_dir(out, ab._sha256(latent))
+    staging = ab._staging_dir(out, "k2", ab._sha256(latent))
     stub = json.loads(ab._unit_result_path(staging, "k2", "vanilla_vae").read_text())
     assert stub["status"] == "failed"
     assert stub["returncode"] == 1
@@ -1248,7 +1604,7 @@ def test_a_missing_latent_is_refused_before_any_worker_starts(tmp_path: Path, mo
     present.write_bytes(b"a latent")
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
 
     with pytest.raises(SystemExit):
         ab.main(
@@ -1278,7 +1634,7 @@ def test_stems_that_differ_only_in_case_are_refused(tmp_path: Path, monkeypatch)
     second.write_bytes(b"two")
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
 
     with pytest.raises(SystemExit):
         ab.main(
@@ -1518,7 +1874,7 @@ def test_flux3_reference_is_forwarded_to_the_reference_worker_only(
     cmds: list[list[str]] = []
     ok = _fake_worker_factory(None)
     monkeypatch.setattr(ab.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or ok(cmd))
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     argv = ["--latent", str(latent), "--out-dir", str(tmp_path / "out"), "--no-lpips"]
 
     assert ab.main([*argv, "--flux3-reference", flag]) == 0
@@ -1539,7 +1895,7 @@ def test_flux3_reference_not_given_is_not_forwarded(tmp_path: Path, monkeypatch)
     cmds: list[list[str]] = []
     ok = _fake_worker_factory(None)
     monkeypatch.setattr(ab.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or ok(cmd))
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
 
     assert ab.main(["--latent", str(latent), "--out-dir", str(tmp_path / "o"), "--no-lpips"]) == 0
 
@@ -1555,7 +1911,7 @@ def test_flux3_reference_accepts_only_vae_only_or_full_model(tmp_path: Path, mon
     latent.write_bytes(b"a latent")
     launched, run = _launch_recorder()
     monkeypatch.setattr(ab.subprocess, "run", run)
-    monkeypatch.setattr(ab, "_environment", dict)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(_ENV_A))
     argv = ["--latent", str(latent), "--out-dir", str(tmp_path / "o"), "--no-lpips"]
 
     with pytest.raises(SystemExit):
@@ -1813,6 +2169,7 @@ def test_a_reference_the_latent_can_no_longer_name_is_measured_again(tmp_path: P
             {
                 "status": "ok",
                 "latent_sha256": sha,
+                "image_sha256": _PNG_SHA256,
                 "reference": {"family": "flux2-klein", "quantize": 4, "source": "full-model"},
                 "environment": dict(_ENV_A),
             }
@@ -1827,3 +2184,529 @@ def test_a_reference_the_latent_can_no_longer_name_is_measured_again(tmp_path: P
 
     assert reason is not None
     assert "family" in reason
+
+
+# ---------------------------------------------------------------------------
+# Uncommitted source changes: a unit is reused only for the same content
+# ---------------------------------------------------------------------------
+
+_CLEAN = {"git_dirty": False, "git_dirty_digest": None}
+_CLEAN_WITHOUT_A_DIGEST_FIELD = {"git_dirty": False}
+_DIRTY_A = {"git_dirty": True, "git_dirty_digest": "a" * 64}
+_DIRTY_B = {"git_dirty": True, "git_dirty_digest": "b" * 64}
+_DIRTY_WITHOUT_A_DIGEST_FIELD = {"git_dirty": True}
+_DIRTY_UNREADABLE = {"git_dirty": True, "git_dirty_digest": None}
+_UNKNOWN = {"git_dirty": None, "git_dirty_digest": None}
+_NO_COMMIT = {**_CLEAN, "git_commit": None}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "current", "reused"),
+    [
+        (_CLEAN, _CLEAN, True),
+        (_CLEAN_WITHOUT_A_DIGEST_FIELD, _CLEAN, True),
+        (_DIRTY_A, _DIRTY_A, True),
+        (_DIRTY_A, _DIRTY_B, False),
+        (_CLEAN, _DIRTY_A, False),
+        (_DIRTY_A, _CLEAN, False),
+        (_DIRTY_WITHOUT_A_DIGEST_FIELD, _DIRTY_A, False),
+        (_DIRTY_WITHOUT_A_DIGEST_FIELD, _DIRTY_WITHOUT_A_DIGEST_FIELD, False),
+        (_DIRTY_UNREADABLE, _DIRTY_UNREADABLE, False),
+        (_UNKNOWN, _CLEAN, False),
+        (_CLEAN, _UNKNOWN, False),
+        (_UNKNOWN, _UNKNOWN, False),
+        ({}, {}, False),
+        (_NO_COMMIT, _NO_COMMIT, False),
+    ],
+)
+def test_a_unit_is_reused_only_for_the_same_source_state(
+    tmp_path: Path, recorded: dict[str, object], current: dict[str, object], reused: bool
+) -> None:
+    """Catches: a unit measured with other uncommitted changes reused because the commit is the
+    same, a dirty result without a digest trusted, two unreadable or unknown states taken for
+    equal, and an unknown git state read as clean."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    versions = {"git_commit": "aaaa1111", "mflux": "0.24.0", "mlx": "0.31.0"}
+    ab._unit_result_path(tmp_path, "lat", "identity").write_text(
+        json.dumps(
+            {"status": "ok", "latent_sha256": "aaaa", "environment": {**versions, **recorded}}
+            | {"image_sha256": _PNG_SHA256}
+        )
+    )
+    ab._unit_image_path(tmp_path, "lat", "identity").write_bytes(b"png")
+
+    reason = ab._rerun_reason(
+        tmp_path, "lat", "identity", latent_sha256="aaaa", current={**versions, **current}
+    )
+
+    assert (reason is None) is reused, reason
+
+
+def _digest_of(monkeypatch, root: Path, status: str, listed: dict[str, str] | None = None):
+    """`git_dirty_digest` of `_environment()` for a checkout at `root` whose git reports
+    `status`; `listed` answers `git ls-files` for an untracked folder by its path."""
+    import scripts.ab_taef2_bn_domain as ab
+    import scripts.run_showcase as rs
+
+    def _git_stdout(*argv: str) -> str | None:
+        if argv[:2] == ("rev-parse", "HEAD"):
+            return "0123abcd\n"
+        if argv == _STATUS:
+            return status
+        if argv == _TOP_LEVEL:
+            return f"{root}\n"
+        assert argv[:-1] == ("ls-files", "--others", "--exclude-standard", "-z", "--"), argv
+        return (listed or {}).get(argv[-1])
+
+    monkeypatch.setattr(rs, "_build_hardware_metadata", lambda: {"chip": "Apple M1 Max"})
+    monkeypatch.setattr(rs, "_REPO_ROOT", root)
+    monkeypatch.setattr(rs, "_git_stdout", _git_stdout)
+    return ab._environment()["git_dirty_digest"]
+
+
+def _checkout(root: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    return root
+
+
+@pytest.mark.parametrize("status", [" M src/a.py\0", "?? src/a.py\0"])
+def test_the_digest_follows_the_content_of_tracked_and_untracked_files(
+    monkeypatch, tmp_path: Path, status: str
+) -> None:
+    """Catches: a digest over the file names alone, so a second edit to a file that was already
+    dirty goes unseen; and one that changes when nothing did, which would stop every resume."""
+    root = _checkout(tmp_path, {"src/a.py": "x = 1\n"})
+    first = _digest_of(monkeypatch, root, status)
+    assert first is not None
+    assert _digest_of(monkeypatch, root, status) == first
+
+    _checkout(root, {"src/a.py": "x = 2\n"})
+    assert _digest_of(monkeypatch, root, status) != first
+
+
+def test_staging_the_same_content_keeps_the_digest(monkeypatch, tmp_path: Path) -> None:
+    """Catches: a digest over git's status columns or listing order, so `git add` alone makes
+    every finished unit look stale."""
+    root = _checkout(tmp_path, {"src/new.py": "x = 1\n", "src/z.py": "z = 1\n"})
+
+    unstaged = _digest_of(monkeypatch, root, " D src/old.py\0 M src/z.py\0?? src/new.py\0")
+    staged = _digest_of(monkeypatch, root, "R  src/new.py\0src/old.py\0M  src/z.py\0")
+
+    assert staged == unstaged
+
+
+def test_the_digest_tells_names_content_and_deletion_apart(monkeypatch, tmp_path: Path) -> None:
+    """Catches: a deleted file hashed like an empty one, and content hashed without the name of
+    the file that holds it (the same text under another name)."""
+    root = _checkout(tmp_path, {"src/a.py": "1", "src/b.py": "1", "src/empty.py": ""})
+    in_a = _digest_of(monkeypatch, root, " M src/a.py\0")
+    empty = _digest_of(monkeypatch, root, " M src/empty.py\0")
+    assert _digest_of(monkeypatch, root, " M src/b.py\0") != in_a
+
+    (root / "src/empty.py").rename(root / "moved-away")
+    deleted = _digest_of(monkeypatch, root, " D src/empty.py\0")
+    assert deleted is not None
+    assert deleted != empty
+
+
+def test_a_folder_replaced_by_a_file_still_has_a_digest(monkeypatch, tmp_path: Path) -> None:
+    """Catches: the old path under a name that is now a file read as unreadable instead of gone,
+    so a run in that tree never resumes."""
+    root = _checkout(tmp_path, {"src/a": "x = 1\n"})
+
+    assert _digest_of(monkeypatch, root, " D src/a/b.py\0?? src/a\0") is not None
+
+
+def test_the_digest_covers_the_files_of_an_untracked_folder(monkeypatch, tmp_path: Path) -> None:
+    """Catches: `git status` naming a new folder as one `dir/` entry and the files in it never
+    read; and a file git ignores there (bytecode the run itself writes) changing the digest."""
+    root = _checkout(tmp_path, {"src/new/a.py": "x = 1\n", "src/new/__pycache__/a.pyc": "1"})
+    status, listed = "?? src/new/\0", {"src/new/": "src/new/a.py\0"}
+    first = _digest_of(monkeypatch, root, status, listed)
+    assert first is not None
+
+    _checkout(root, {"src/new/__pycache__/a.pyc": "2"})
+    assert _digest_of(monkeypatch, root, status, listed) == first
+    _checkout(root, {"src/new/a.py": "x = 2\n"})
+    assert _digest_of(monkeypatch, root, status, listed) != first
+
+
+def test_a_dirty_tree_that_cannot_be_read_has_no_digest(monkeypatch, tmp_path: Path) -> None:
+    """Catches: a folder git cannot list, or an entry that is not a readable file, hashed as if
+    it were gone; that state would then equal every other unreadable one."""
+    root = _checkout(tmp_path, {"src/nested/a.py": "x = 1\n"})
+
+    assert _digest_of(monkeypatch, root, "?? src/new/\0") is None
+    nested_repo = {"src/nested/": "src/nested/\0"}
+    assert _digest_of(monkeypatch, root, "?? src/nested/\0", nested_repo) is None
+
+
+def test_a_clean_tree_has_no_digest(monkeypatch, tmp_path: Path) -> None:
+    """Catches: the hash of nothing recorded for a clean tree as if changes had been read."""
+    assert _digest_of(monkeypatch, tmp_path, "") is None
+
+
+@pytest.mark.parametrize(
+    ("edited", "expected"),
+    [(False, ["bn_inverse", "identity"]), (True, ["vanilla_vae", "bn_inverse", "identity"])],
+)
+def test_an_interrupted_dirty_run_resumes_only_in_an_unchanged_tree(
+    tmp_path: Path, monkeypatch, edited: bool, expected: list[str]
+) -> None:
+    """Catches: a dirty tree that never resumes (every unit decoded again after each stop), and
+    a resume that publishes a unit measured before another edit next to the new ones."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    latent = _save_latent(tmp_path / "lat.safetensors", None)
+    env = {**_ENV_A, **_DIRTY_A}
+    launched = _ab_with_the_real_reference_worker(monkeypatch, env)
+    out = tmp_path / "out"
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]
+    _main_with_one_failing_unit(monkeypatch, argv, "bn_inverse")
+    launched.clear()
+    if edited:
+        env.update(_DIRTY_B)
+
+    assert ab.main(argv) == 0
+
+    assert launched == expected
+    rerun = json.loads((out / "lat.report.json").read_text())["rerun"]
+    assert ("vanilla_vae" in rerun) is edited
+    if edited:
+        assert "aaaaaaaaaaaa" in rerun["vanilla_vae"]
+        assert "bbbbbbbbbbbb" in rerun["vanilla_vae"]
+
+
+def test_a_unit_records_the_source_state_it_started_from(monkeypatch, tmp_path: Path) -> None:
+    """Catches: the source state read after the decode, so a file edited while the unit ran
+    marks a result of the old code as measured by the new one."""
+    import scripts.ab_taef2_bn_domain as ab
+    import scripts.bench_decode as bench
+
+    env = {**_ENV_A, **_DIRTY_A}
+    _ab_with_the_real_reference_worker(monkeypatch, env)
+    echo = bench._prep_full_vae_flux2
+
+    def _edit_while_decoding(*args: object, **kwargs: object):
+        env.update(_DIRTY_B)
+        return echo(*args, **kwargs)
+
+    monkeypatch.setattr(bench, "_prep_full_vae_flux2", _edit_while_decoding)
+    latent = _save_latent(tmp_path / "lat.safetensors", None)
+    argv = ["--worker", "vanilla_vae", "--latent", str(latent), "--out-dir", str(tmp_path)]
+    assert ab.main(argv) == 0
+
+    result = json.loads(ab._unit_result_path(tmp_path, "lat", "vanilla_vae").read_text())
+    assert result["environment"]["git_dirty_digest"] == "a" * 64
+
+
+# Runs a TAEF2 worker in a new interpreter up to its memory limits, so nothing is decoded.
+_WORKER_START = """
+import sys
+import mlx.core as mx
+import scripts.ab_taef2_bn_domain as ab
+
+def environment():
+    print("mlx_taef.integrations.mflux" in sys.modules)
+    return {}
+
+def limits(condition):
+    print(mx.get_peak_memory())
+    raise SystemExit(0)
+
+ab._environment = environment
+ab._install_worker_limits = limits
+ab.main(sys.argv[1:])
+"""
+
+
+def test_a_worker_loads_the_unpack_step_before_it_records_the_source(tmp_path: Path) -> None:
+    """Catches: the module with the unpack and batch-norm step imported after the source state is
+    read, so an edit in between runs under the record of the old code; and an import that
+    allocates MLX memory before the limits are installed. Needs a new interpreter: this one has
+    the module loaded already."""
+    import subprocess
+    import sys
+
+    argv = ["--worker", "identity", "--latent", str(tmp_path / "lat.safetensors")]
+    done = subprocess.run(
+        [sys.executable, "-c", _WORKER_START, *argv, "--out-dir", str(tmp_path)],
+        cwd=Path(__file__).parent.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    loaded_at_the_record, allocated_before_the_limits = done.stdout.split()
+    assert loaded_at_the_record == "True"
+    assert allocated_before_the_limits == "0"
+
+
+def _flux2_reference_result(tmp_path: Path, reference: dict[str, object] | None) -> dict[str, Any]:
+    """A finished `vanilla_vae` unit for a latent without metadata (the FLUX.2 Klein reference),
+    holding `reference` unless it is None; returns the arguments `_rerun_reason` needs for it."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    latent = _save_latent(tmp_path / "lat.safetensors", None)
+    sha = ab._sha256(latent)
+    result: dict[str, object] = {"status": "ok", "latent_sha256": sha, "environment": _ENV_A}
+    result["image_sha256"] = _PNG_SHA256
+    if reference is not None:
+        result["reference"] = reference
+    ab._unit_result_path(tmp_path, "lat", "vanilla_vae").write_text(json.dumps(result))
+    ab._unit_image_path(tmp_path, "lat", "vanilla_vae").write_bytes(b"png")
+    bf16 = ab._ReferenceRequest(latent=latent, reference_quantize="bf16", flux3_reference=None)
+    return {"latent_sha256": sha, "current": _ENV_A, "reference": bf16}
+
+
+def test_a_reference_unit_that_names_no_reference_is_measured_again(tmp_path: Path) -> None:
+    """Catches: a full-VAE image that does not say how it was built reused for any request."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    request = _flux2_reference_result(tmp_path, None)
+
+    reason = ab._rerun_reason(tmp_path, "lat", "vanilla_vae", **request)
+    assert reason == "reference unrecorded"
+    # Nothing to compare with when no reference is asked for.
+    request["reference"] = None
+    assert ab._rerun_reason(tmp_path, "lat", "vanilla_vae", **request) is None
+
+
+def test_a_reference_without_its_precision_is_not_read_as_bf16(tmp_path: Path) -> None:
+    """Catches: a missing `quantize` read like the recorded `null` that means bf16, so a
+    reference of unknown precision is reused for a bf16 request."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    request = _flux2_reference_result(tmp_path, {"family": "flux2-klein", "source": "vae-only"})
+    reason = ab._rerun_reason(tmp_path, "lat", "vanilla_vae", **request)
+    assert reason == "reference unrecorded -> bf16"
+
+    bf16 = {"family": "flux2-klein", "quantize": None, "source": "vae-only"}
+    request = _flux2_reference_result(tmp_path, bf16)
+    assert ab._rerun_reason(tmp_path, "lat", "vanilla_vae", **request) is None
+
+
+def test_a_reference_without_its_source_is_measured_again(tmp_path: Path) -> None:
+    """Catches: a missing `source` read as the source this run asks for, so a reference that does
+    not say whether the whole model or the VAE files made it is reused."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    request = _flux2_reference_result(tmp_path, {"family": "flux2-klein", "quantize": None})
+
+    reason = ab._rerun_reason(tmp_path, "lat", "vanilla_vae", **request)
+    assert reason == "reference unrecorded -> vae-only"
+
+
+@pytest.fixture
+def real_git(monkeypatch, tmp_path: Path):
+    """Runs the installed git in a temporary repository; nothing of the user's git setup counts
+    (global and system config, global ignore file, templates, a `GIT_DIR` set by a hook)."""
+    import os
+    import shutil
+    import subprocess
+
+    import scripts.run_showcase as rs
+
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-config"))
+    monkeypatch.setattr(rs, "_build_hardware_metadata", lambda: {"chip": "Apple M1 Max"})
+    repo = _checkout(tmp_path / "repo", {"src/a.py": "x = 1\n", "inner/src/a.py": "x = 1\n"})
+
+    def _git(*argv: str) -> None:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", *identity, *argv], cwd=repo, check=True, capture_output=True)
+
+    _git("init", "-q", "--template=")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "init")
+    return repo, _git
+
+
+def _real_source_state(monkeypatch, root: Path) -> tuple[object, object]:
+    import scripts.ab_taef2_bn_domain as ab
+    import scripts.run_showcase as rs
+
+    monkeypatch.setattr(rs, "_REPO_ROOT", root)
+    env = ab._environment()
+    return env["git_dirty"], env["git_dirty_digest"]
+
+
+def test_the_digest_follows_real_git(monkeypatch, tmp_path: Path, real_git) -> None:
+    """Catches: a reading of git's output that real git does not print (the paths, the single
+    entry for an untracked folder, the entries after staging), which a stand-in would hide."""
+    repo, git = real_git
+    assert _real_source_state(monkeypatch, repo) == (False, None)
+
+    _checkout(repo, {"src/a.py": "x = 2\n"})
+    _, edited = _real_source_state(monkeypatch, repo)
+    _checkout(repo, {"src/a.py": "x = 3\n"})
+    _, edited_again = _real_source_state(monkeypatch, repo)
+    _checkout(repo, {"src/new/b c.py": "y = 1\n"})
+    _, with_folder = _real_source_state(monkeypatch, repo)
+    _checkout(repo, {"src/new/b c.py": "y = 2\n"})
+    _, folder_edited = _real_source_state(monkeypatch, repo)
+    digests = [edited, edited_again, with_folder, folder_edited]
+    assert None not in digests
+    assert len(set(digests)) == 4
+
+    git("add", ".")
+    assert _real_source_state(monkeypatch, repo) == (True, folder_edited)
+    # The same checkout reached through a link is still its own top level.
+    (tmp_path / "link").symlink_to(repo)
+    assert _real_source_state(monkeypatch, tmp_path / "link") == (True, folder_edited)
+
+
+def test_a_new_source_file_counts_when_git_is_set_to_hide_it(monkeypatch, real_git) -> None:
+    """Catches: `status.showUntrackedFiles=no` in the user's git config making a tree with a new
+    source file read as clean, so units measured before and after it count as the same code."""
+    repo, git = real_git
+    git("config", "status.showUntrackedFiles", "no")
+    assert _real_source_state(monkeypatch, repo) == (False, None)
+
+    _checkout(repo, {"src/new.py": "x = 1\n"})
+    dirty, digest = _real_source_state(monkeypatch, repo)
+    assert dirty is True
+    assert digest is not None
+    _checkout(repo, {"src/new.py": "x = 2\n"})
+    assert _real_source_state(monkeypatch, repo)[1] not in (None, digest)
+
+
+def test_a_checkout_inside_another_repository_has_no_digest(monkeypatch, real_git) -> None:
+    """Catches: git's paths, which start at the outer repository's top level, joined to the
+    checkout's own folder: every file then reads as missing and no edit changes the digest."""
+    repo, _ = real_git
+    _checkout(repo, {"inner/src/a.py": "x = 2\n"})
+
+    assert _real_source_state(monkeypatch, repo / "inner") == (True, None)
+
+
+_NO_GIT = {"git_commit": None, "git_dirty": None, "git_dirty_digest": None}
+
+
+def _run_changing_the_environment(
+    monkeypatch, env: dict[str, object], change: dict[str, object], argv: list[str]
+) -> tuple[int, list[str]]:
+    """`ab.main(argv)` with fake workers; `env` takes `change` once the first unit has finished.
+    Returns the exit code and the conditions launched."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    monkeypatch.setattr(ab, "_environment", lambda: dict(env))
+    launched, run = _launch_recorder()
+
+    def _run(cmd: list[str], **kwargs: object):
+        done = run(cmd, **kwargs)
+        if len(launched) == 1:
+            env.update(change)
+        return done
+
+    monkeypatch.setattr(ab.subprocess, "run", _run)
+    return ab.main(argv), [condition for _, condition in launched]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _DIRTY_B,
+        {"git_commit": "bbbb2222"},
+        {"mflux": "0.25.0"},
+        {"mlx": "0.32.0"},
+        _NO_GIT,
+    ],
+    ids=["edit", "commit", "mflux", "mlx", "git-lost"],
+)
+def test_units_measured_by_different_code_are_not_published_together(
+    tmp_path: Path, monkeypatch, capsys, change: dict[str, object]
+) -> None:
+    """Catches: a file edited (or a package or commit changed) while a run is going, and one
+    report that scores an image of the old code against an image of the new code."""
+    latent, out = tmp_path / "lat.safetensors", tmp_path / "out"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]
+    env = {**_ENV_A, **_DIRTY_A}
+
+    code, launched = _run_changing_the_environment(monkeypatch, env, change, argv)
+
+    assert (code, launched) == (1, ["vanilla_vae", "bn_inverse", "identity"])
+    assert [p.name for p in out.iterdir() if p.is_file()] == []
+    (stop,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[stop]")]
+    for condition in ("vanilla_vae", "bn_inverse", "identity"):
+        assert condition in stop
+
+
+def test_a_run_stopped_by_an_edit_resumes_with_only_the_old_unit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Catches: the staged units thrown away when a run stops over an edit, or the unit of the
+    old code kept."""
+    latent, out = tmp_path / "lat.safetensors", tmp_path / "out"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]
+    env = {**_ENV_A, **_DIRTY_A}
+    assert _run_changing_the_environment(monkeypatch, env, _DIRTY_B, argv)[0] == 1
+
+    code, launched = _run_changing_the_environment(monkeypatch, env, {}, argv)
+
+    assert (code, launched) == (0, ["vanilla_vae"])
+    units = json.loads((out / "lat.report.json").read_text())["units"]
+    assert {unit["environment"]["git_dirty_digest"] for unit in units.values()} == {"b" * 64}
+
+
+@pytest.mark.parametrize("readable_units", [0, 2])
+@pytest.mark.parametrize("state", [_DIRTY_UNREADABLE, _UNKNOWN], ids=["no-digest", "no-status"])
+def test_units_of_an_unreadable_source_are_not_published(
+    tmp_path: Path, monkeypatch, capsys, state: dict[str, object], readable_units: int
+) -> None:
+    """Catches: units of a known commit whose uncommitted source could not be read taken for units
+    of the same code (an edit between two of them leaves no trace), whether that is every unit or
+    only the last; and a stop that only says to run again, which changes nothing."""
+    import scripts.ab_taef2_bn_domain as ab
+
+    latent, out = tmp_path / "lat.safetensors", tmp_path / "out"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    env = dict(_ENV_A)
+    monkeypatch.setattr(ab, "_environment", lambda: dict(env))
+    launched, run = _launch_recorder()
+
+    def _run(cmd: list[str], **kwargs: object):
+        if len(launched) == readable_units:
+            env.update(state)
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(ab.subprocess, "run", _run)
+
+    assert ab.main(["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]) == 1
+
+    assert [p.name for p in out.iterdir() if p.is_file()] == []
+    staging = ab._staging_dir(out, "lat", ab._sha256(latent))
+    assert {p.name for p in staging.iterdir()} == {
+        f"lat.{condition}.{suffix}"
+        for condition in ("vanilla_vae", "bn_inverse", "identity")
+        for suffix in ("png", "json")
+    }
+    (stop,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[stop]")]
+    assert "uncommitted source could not be read" in stop
+    assert "commit the change, or remove what git cannot read" in stop
+    assert str(staging) in stop
+
+
+def test_a_run_without_git_still_publishes(tmp_path: Path, monkeypatch) -> None:
+    """Catches: an unknown source state read as a difference between units, so a run outside a
+    git checkout never publishes."""
+    latent, out = tmp_path / "lat.safetensors", tmp_path / "out"
+    latent.write_bytes(_latent_bytes(b"a latent"))
+    argv = ["--latent", str(latent), "--out-dir", str(out), "--no-lpips"]
+
+    code, _ = _run_changing_the_environment(monkeypatch, {**_ENV_A, **_NO_GIT}, {}, argv)
+
+    assert code == 0
+    assert (out / "lat.report.json").exists()

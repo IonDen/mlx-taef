@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `scripts/ab_taef2_bn_domain.py`: a bf16 reference built from VAE files alone (loaders in
+  `scripts/bench_decode.py`) now reads mflux's pinned snapshot in the local Hugging Face cache and
+  never downloads. A missing file stops only the latent being processed, and the error gives the
+  `hf download` command; other `--latent` files still run, and the exit code is 1.
+- The same script reuses a finished unit only if commit, mflux, MLX and uncommitted source changes
+  match. In a git checkout it does not publish units from different code together; without git it
+  cannot tell, publishes anyway and never reuses those units. If git reports uncommitted source
+  the script cannot read, it refuses to publish and says why. Reference records give the weight dtype.
+- The same script records each image's sha256 in its unit result and reuses or resumes the unit only
+  with that image. An interrupted publish no longer leaves the old report beside new results.
+  Results published before this change have no sha256 and are measured again.
+
 ### Deprecated
 - Reading `TAESD_CONFIG`, `TAESDXL_CONFIG`, `TAEF1_CONFIG`, `TAEF2_CONFIG`, `ALL_VARIANTS` or
   `VARIANTS` from `mlx_taef.variants` now gives a `DeprecationWarning`. The values are unchanged.

@@ -755,8 +755,9 @@ def _refuse_real_mflux_models(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _real_weight_loaders() -> list[tuple[type, str]]:
-    """The mflux weight seams the VAE-only FLUX.2 reference reaches (a Hub resolve or load
-    each), plus the real Flux2VAE constructor (guarded through `__init__` below)."""
+    """The mflux weight seams of the VAE-only references: the loaders they call and
+    `PathResolution.resolve`, which can download and must never be reached. The real Flux2VAE
+    constructor is guarded through `__init__` below."""
     from mflux.models.common.resolution.path_resolution import PathResolution
     from mflux.models.common.weights.loading.weight_applier import WeightApplier
     from mflux.models.common.weights.loading.weight_loader import WeightLoader
@@ -827,6 +828,15 @@ def test_the_real_model_guard_fires_on_a_real_flux2_constructor() -> None:
         bench._prep_full_vae_flux2(mx.zeros((1, 6, 128)), 32, 48)
 
 
+def _parameters_of(dtypes: tuple[str, ...]) -> dict[str, object]:
+    """A nested parameter tree, as `nn.Module.parameters()` returns it, with one array per dtype
+    and the first dtype twice."""
+    import mlx.core as mx
+
+    arrays = [mx.zeros((1,), dtype=getattr(mx, name)) for name in (*dtypes, dtypes[0])]
+    return {"decoder": {"blocks": [{"weight": a} for a in arrays]}}
+
+
 class _FakeFlux3Reference:
     """Stands in for mflux's Flux3Klein in the full-VAE reference: records its build and the
     tensor its VAE was asked to decode, and returns a mid-grey (B, 3, H, W) image in [-1, 1]."""
@@ -835,6 +845,8 @@ class _FakeFlux3Reference:
     decoded: ClassVar[list[object]] = []
     # None: the VAE has no `decode_mode` attribute at all (older mflux).
     vae_decode_mode: ClassVar[str | None] = None
+    # The dtypes of the VAE's parameters, by MLX name.
+    vae_dtypes: ClassVar[tuple[str, ...]] = ("bfloat16",)
 
     def __init__(self, *, quantize: int | None = None, model_config: object = None) -> None:
         import mlx.core as mx
@@ -847,7 +859,8 @@ class _FakeFlux3Reference:
             return mx.zeros((batch, 3, h * 16, w * 16))
 
         vae_attrs: dict[str, object] = {
-            "decode_packed_latents": staticmethod(_decode_packed_latents)
+            "decode_packed_latents": staticmethod(_decode_packed_latents),
+            "parameters": staticmethod(lambda: _parameters_of(type(self).vae_dtypes)),
         }
         if type(self).vae_decode_mode is not None:
             vae_attrs["decode_mode"] = type(self).vae_decode_mode
@@ -863,6 +876,7 @@ def fake_reference(monkeypatch: pytest.MonkeyPatch) -> type[_FakeFlux3Reference]
     monkeypatch.setattr(_FakeFlux3Reference, "built", [])
     monkeypatch.setattr(_FakeFlux3Reference, "decoded", [])
     monkeypatch.setattr(_FakeFlux3Reference, "vae_decode_mode", None)
+    monkeypatch.setattr(_FakeFlux3Reference, "vae_dtypes", ("bfloat16",))
     monkeypatch.setattr(flux2_module, "Flux2Klein", _FakeFlux3Reference)
     monkeypatch.setattr(flux3_module, "Flux3Klein", _FakeFlux3Reference)
     return _FakeFlux3Reference
@@ -883,6 +897,7 @@ def test_prep_full_vae_flux2_builds_at_4_bits_by_default_and_says_so(fake_refere
         "quantize": 4,
         "decode_mode": "mode-from-the-vae",
         "source": "full-model",
+        "weight_dtypes": ["bfloat16"],
     }
     assert thunk().shape == (1, 32, 48, 3)
 
@@ -910,14 +925,17 @@ _KLEIN_4B_PIN = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
 
 
 class _FakeVaeOnly:
-    """Stands in for mflux's PathResolution.resolve, WeightLoader.load_single_local,
+    """Stands in for mflux's WeightLoader.load_single_local,
     WeightApplier.apply_and_quantize_single and Flux2VAE; every call lands in one shared,
-    ordered event log. `resolve` answers with `root`, a tmp snapshot folder."""
+    ordered event log. `cache` is the tmp Hugging Face cache, `root` klein-4B's pinned snapshot
+    in it."""
 
     events: ClassVar[list[tuple[object, ...]]] = []
     decoded: ClassVar[list[object]] = []
     loaded_weights: ClassVar[object] = object()
+    cache: ClassVar[Path] = Path()
     root: ClassVar[Path] = Path()
+    vae_dtypes: ClassVar[tuple[str, ...]] = ("bfloat16",)
 
     class Vae:
         decode_mode = "legacy"  # the real Flux2VAE's class default
@@ -926,10 +944,8 @@ class _FakeVaeOnly:
             _FakeVaeOnly.events.append(("Flux2VAE",))
 
         def parameters(self) -> dict[str, object]:
-            import mlx.core as mx
-
             _FakeVaeOnly.events.append(("parameters", self.decode_mode))
-            return {"w": mx.zeros((1,))}
+            return _parameters_of(_FakeVaeOnly.vae_dtypes)
 
         def decode_packed_latents(self, packed: object) -> object:
             import mlx.core as mx
@@ -937,13 +953,6 @@ class _FakeVaeOnly:
             _FakeVaeOnly.decoded.append(packed)
             batch, _, h, w = packed.shape  # type: ignore[attr-defined]
             return mx.zeros((batch, 3, h * 16, w * 16))
-
-    @staticmethod
-    def resolve(
-        path: str | None, patterns: list[str] | None = None, saved_subdirs: object = None
-    ) -> Path:
-        _FakeVaeOnly.events.append(("resolve", path, patterns))
-        return _FakeVaeOnly.root
 
     @staticmethod
     def load_single_local(component: Any, root_path: Path) -> object:
@@ -970,25 +979,58 @@ class _FakeVaeOnly:
         )
 
 
+# mflux 0.24.0 `ModelRevisions.PINNED` for the two FLUX 3 Image Klein checkpoints.
+_FLUX3_KLEIN_PIN = "8454017f9ebaada30c998fccd9f67a80c7580f68"
+_FLUX3_KLEIN_BASE_PIN = "1469d27cfb9bb1bd81d3a93f5a023b39dbf136e4"
+_FLUX3_CASES = [
+    ("flux3-image-klein", "black-forest-labs/flux-3-image-klein", _FLUX3_KLEIN_PIN),
+    ("flux3-image-klein-base", "black-forest-labs/flux-3-image-klein-base", _FLUX3_KLEIN_BASE_PIN),
+]
+_VAE_ONLY_CASES = [
+    ("flux2-klein", "black-forest-labs/FLUX.2-klein-4B", _KLEIN_4B_PIN),
+    *_FLUX3_CASES,
+]
+
+
+def _hf_cache_snapshot(cache: Path, repo_id: str, revision: str) -> Path:
+    return cache / f"models--{repo_id.replace('/', '--')}" / "snapshots" / revision
+
+
 @pytest.fixture
-def fake_vae_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> type[_FakeVaeOnly]:
-    """The four mflux seams of the VAE-only load, patched in their own modules, over a tmp
-    snapshot at klein-4B's pinned commit holding one VAE file (plus a macOS `._` sidecar mflux
-    skips). Flux2Klein and `WeightLoader.load_single` stay under the autouse guard."""
+def vae_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A tmp Hugging Face cache (`HF_HUB_CACHE`) holding each VAE-only repo at mflux's pinned
+    commit: one VAE file, its config, and a macOS `._` sidecar mflux skips."""
+    import huggingface_hub.constants as hf_constants
+
+    cache = tmp_path / "hf-cache"
+    for _, repo_id, pin in _VAE_ONLY_CASES:
+        vae_dir = _hf_cache_snapshot(cache, repo_id, pin) / "vae"
+        vae_dir.mkdir(parents=True)
+        (vae_dir / "diffusion_pytorch_model.safetensors").write_bytes(_FAKE_VAE_BYTES)
+        (vae_dir / "._diffusion_pytorch_model.safetensors").write_bytes(b"AppleDouble")
+        (vae_dir / "config.json").write_bytes(b"{}")
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(cache))
+    return cache
+
+
+@pytest.fixture
+def fake_vae_only(monkeypatch: pytest.MonkeyPatch, vae_cache: Path) -> type[_FakeVaeOnly]:
+    """The three mflux seams of the VAE-only load, patched in their own modules, over
+    `vae_cache`. Flux2Klein, `WeightLoader.load_single` and `PathResolution.resolve` stay under
+    the autouse guard."""
     import mflux.models.flux2.model.flux2_vae.vae as vae_module
-    from mflux.models.common.resolution.path_resolution import PathResolution
     from mflux.models.common.weights.loading.weight_applier import WeightApplier
     from mflux.models.common.weights.loading.weight_loader import WeightLoader
 
-    root = tmp_path / "models--black-forest-labs--FLUX.2-klein-4B" / "snapshots" / _KLEIN_4B_PIN
-    (root / "vae").mkdir(parents=True)
-    (root / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(_FAKE_VAE_BYTES)
-    (root / "vae" / "._diffusion_pytorch_model.safetensors").write_bytes(b"AppleDouble")
-    (root / "vae" / "config.json").write_bytes(b"{}")
     monkeypatch.setattr(_FakeVaeOnly, "events", [])
     monkeypatch.setattr(_FakeVaeOnly, "decoded", [])
-    monkeypatch.setattr(_FakeVaeOnly, "root", root)
-    monkeypatch.setattr(PathResolution, "resolve", staticmethod(_FakeVaeOnly.resolve))
+    monkeypatch.setattr(_FakeVaeOnly, "vae_dtypes", ("bfloat16",))
+    monkeypatch.setattr(_FakeVaeOnly, "cache", vae_cache)
+    monkeypatch.setattr(
+        _FakeVaeOnly,
+        "root",
+        _hf_cache_snapshot(vae_cache, "black-forest-labs/FLUX.2-klein-4B", _KLEIN_4B_PIN),
+    )
     monkeypatch.setattr(
         WeightLoader, "load_single_local", staticmethod(_FakeVaeOnly.load_single_local)
     )
@@ -1004,7 +1046,7 @@ def fake_vae_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> type[_Fake
 def test_prep_full_vae_flux2_bf16_loads_only_the_klein_4b_vae_file(fake_vae_only) -> None:
     """Catches: a bf16 reference that builds Flux2Klein (transformer + text encoder download;
     the autouse constructor guard fires), the wrong repo or file pattern, weights loaded from a
-    folder other than the one resolved, a quantized VAE, a missing low-memory decode mode,
+    folder other than the pinned snapshot, a quantized VAE, a missing low-memory decode mode,
     weights loaded but never applied, or a record that does not say the reference came from
     the VAE file alone, at which revision, with which file bytes."""
     import mlx.core as mx
@@ -1013,17 +1055,18 @@ def test_prep_full_vae_flux2_bf16_loads_only_the_klein_4b_vae_file(fake_vae_only
     thunk = bench._prep_full_vae_flux2(mx.zeros((1, 6, 128)), 32, 48, quantize=None)
 
     assert fake_vae_only.events == [
-        ("resolve", "black-forest-labs/FLUX.2-klein-4B", ["vae/*.safetensors"]),
         ("load_single_local", "vae", fake_vae_only.root),
         ("Flux2VAE",),
         ("apply", True, "Vae", "low_memory", "vae", None),
-        ("parameters", "low_memory"),
+        ("parameters", "low_memory"),  # evaluated
+        ("parameters", "low_memory"),  # read for the record
     ]
     assert thunk.reference_info == {  # type: ignore[attr-defined]
         "family": "flux2-klein",
         "quantize": None,
         "decode_mode": "low_memory",
         "source": "vae-only",
+        "weight_dtypes": ["bfloat16"],
         "repo_id": "black-forest-labs/FLUX.2-klein-4B",
         "file_pattern": "vae/*.safetensors",
         "revision": _KLEIN_4B_PIN,
@@ -1031,29 +1074,6 @@ def test_prep_full_vae_flux2_bf16_loads_only_the_klein_4b_vae_file(fake_vae_only
         "vae_files_sha256": {"vae/diffusion_pytorch_model.safetensors": _FAKE_VAE_SHA256},
     }
     assert thunk().shape == (1, 32, 48, 3)
-
-
-# Bug: the record copies mflux's pin instead of reading the revision of the folder mflux
-# resolved, so a load from another snapshot (a local path, an older pin) still claims the pin.
-def test_vae_only_reference_records_the_resolved_revision_not_the_pin(
-    fake_vae_only, tmp_path: Path
-) -> None:
-    import mlx.core as mx
-    import scripts.bench_decode as bench
-
-    other = tmp_path / "models--x" / "snapshots" / ("0" * 40)
-    (other / "vae").mkdir(parents=True)
-    (other / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"other bytes")
-    fake_vae_only.root = other
-
-    thunk = bench._prep_full_vae_flux2(mx.zeros((1, 6, 128)), 32, 48, quantize=None)
-
-    info = thunk.reference_info  # type: ignore[attr-defined]
-    assert info["revision"] == "0" * 40
-    assert info["revision_pinned"] == _KLEIN_4B_PIN
-    assert info["vae_files_sha256"] == {
-        "vae/diffusion_pytorch_model.safetensors": hashlib.sha256(b"other bytes").hexdigest()
-    }
 
 
 def test_prep_full_vae_flux2_bf16_decodes_the_same_packed_layout_as_4_bit(
@@ -1098,6 +1118,7 @@ def test_prep_full_vae_flux3_records_family_precision_and_decode_mode(
         "quantize": quantize,
         "decode_mode": decode_mode,
         "source": "full-model",
+        "weight_dtypes": ["bfloat16"],
     }
 
 
@@ -1201,52 +1222,19 @@ def test_prep_full_vae_flux3_refuses_an_unknown_family(monkeypatch: pytest.Monke
     assert _FakeFlux3Reference.built == []
 
 
-# mflux 0.24.0 `ModelRevisions.PINNED` for the two FLUX 3 Image Klein checkpoints.
-_FLUX3_KLEIN_PIN = "8454017f9ebaada30c998fccd9f67a80c7580f68"
-_FLUX3_KLEIN_BASE_PIN = "1469d27cfb9bb1bd81d3a93f5a023b39dbf136e4"
-_FLUX3_CASES = [
-    ("flux3-image-klein", "black-forest-labs/flux-3-image-klein", _FLUX3_KLEIN_PIN),
-    ("flux3-image-klein-base", "black-forest-labs/flux-3-image-klein-base", _FLUX3_KLEIN_BASE_PIN),
-]
-
-
-def _hf_cache_snapshot(cache: Path, repo_id: str, revision: str) -> Path:
-    return cache / f"models--{repo_id.replace('/', '--')}" / "snapshots" / revision
-
-
 @pytest.fixture
-def fake_flux3_vae_only(
-    fake_vae_only, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> type[_FakeVaeOnly]:
-    """The VAE-only seams of `fake_vae_only` over a tmp Hugging Face cache (`HF_HUB_CACHE`)
-    holding both FLUX 3 checkpoints' VAE file at mflux's pinned commit; `resolve` answers with
-    the pinned snapshot of the repo it was asked for. Each applied component is kept."""
-    import huggingface_hub.constants as hf_constants
-    from mflux.models.common.resolution.path_resolution import PathResolution
+def fake_flux3_vae_only(fake_vae_only, monkeypatch: pytest.MonkeyPatch) -> type[_FakeVaeOnly]:
+    """The VAE-only seams of `fake_vae_only`, keeping each applied component as well."""
     from mflux.models.common.weights.loading.weight_applier import WeightApplier
 
-    cache = tmp_path / "hf-cache"
-    for _, repo_id, pin in _FLUX3_CASES:
-        vae_dir = _hf_cache_snapshot(cache, repo_id, pin) / "vae"
-        vae_dir.mkdir(parents=True)
-        (vae_dir / "diffusion_pytorch_model.safetensors").write_bytes(_FAKE_VAE_BYTES)
-        (vae_dir / "config.json").write_bytes(b"{}")
-    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(cache))
     applied: list[object] = []
     monkeypatch.setattr(_FakeVaeOnly, "applied_components", applied, raising=False)
-
-    def _resolve(path: str | None, patterns: list[str] | None = None, saved_subdirs: object = None):
-        _FakeVaeOnly.events.append(("resolve", path, patterns))
-        pin = {repo: p for _, repo, p in _FLUX3_CASES}[str(path)]
-        return _hf_cache_snapshot(cache, str(path), pin)
 
     def _apply(weights, model, component, quantize_arg, quantization_predicate=None):  # type: ignore[no-untyped-def]
         applied.append(component)
         return _FakeVaeOnly.apply_and_quantize_single(weights, model, component, quantize_arg)
 
-    monkeypatch.setattr(PathResolution, "resolve", staticmethod(_resolve))
     monkeypatch.setattr(WeightApplier, "apply_and_quantize_single", staticmethod(_apply))
-    fake_vae_only.cache = cache  # type: ignore[attr-defined]
     return fake_vae_only
 
 
@@ -1256,7 +1244,7 @@ def test_prep_full_vae_flux3_vae_only_loads_only_the_family_vae_file(
 ) -> None:
     """Catches: a VAE-only FLUX 3 reference that builds Flux3Klein (the autouse constructor guard
     fires), Base decoded with the distilled checkpoint's VAE (or the reverse), the wrong file
-    pattern, weights loaded from a folder other than the one resolved, a quantized VAE, a missing
+    pattern, weights loaded from a folder other than the pinned snapshot, a quantized VAE, a missing
     low-memory decode mode, weights never applied, or a record without the source, revision,
     pin and file hashes."""
     import mlx.core as mx
@@ -1268,17 +1256,18 @@ def test_prep_full_vae_flux3_vae_only_loads_only_the_family_vae_file(
 
     root = _hf_cache_snapshot(fake_flux3_vae_only.cache, repo_id, pin)
     assert fake_flux3_vae_only.events == [
-        ("resolve", repo_id, ["vae/*.safetensors"]),
         ("load_single_local", "vae", root),
         ("Flux2VAE",),
         ("apply", True, "Vae", "low_memory", "vae", None),
-        ("parameters", "low_memory"),
+        ("parameters", "low_memory"),  # evaluated
+        ("parameters", "low_memory"),  # read for the record
     ]
     assert thunk.reference_info == {  # type: ignore[attr-defined]
         "family": family,
         "quantize": None,
         "decode_mode": "low_memory",
         "source": "vae-only",
+        "weight_dtypes": ["bfloat16"],
         "repo_id": repo_id,
         "file_pattern": "vae/*.safetensors",
         "revision": pin,
@@ -1288,38 +1277,237 @@ def test_prep_full_vae_flux3_vae_only_loads_only_the_family_vae_file(
     assert thunk().shape == (1, 32, 48, 3)
 
 
-@pytest.mark.parametrize("other_revision", [None, "0" * 40])
-def test_flux3_vae_only_refuses_a_vae_missing_from_the_local_cache_without_resolving(
-    fake_flux3_vae_only, other_revision: str | None
-) -> None:
-    """Catches: a missing local VAE handed to PathResolution, whose last rule is a Hub download,
-    instead of a clear error; and a snapshot at another commit accepted for the pinned one."""
-    import shutil
-
+def _prep_vae_only(family: str) -> Any:
+    """The bf16 VAE-only reference of `family`, built through its public prep."""
     import mlx.core as mx
     import scripts.bench_decode as bench
 
+    latent = mx.zeros((1, 6, 128))
+    if family == "flux2-klein":
+        return bench._prep_full_vae_flux2(latent, 32, 48, quantize=None)
+    return bench._prep_full_vae_flux3(
+        latent, 32, 48, family=family, quantize=None, source="vae-only"
+    )
+
+
+_VAE_FILE = "diffusion_pytorch_model.safetensors"
+_VAE_INDEX = "diffusion_pytorch_model.safetensors.index.json"
+
+
+def _no_snapshot(snapshot: Path) -> None:
+    snapshot.rename(snapshot.parent.parent / "moved-away")
+
+
+def _snapshot_at_another_commit(snapshot: Path) -> None:
+    snapshot.rename(snapshot.parent / ("0" * 40))
+
+
+def _only_a_sidecar(snapshot: Path) -> None:
+    (snapshot / "vae" / _VAE_FILE).rename(snapshot / "elsewhere")
+
+
+def _a_link_to_a_missing_blob(snapshot: Path) -> None:
+    (snapshot / "vae" / _VAE_FILE).rename(snapshot / "elsewhere")
+    (snapshot / "vae" / _VAE_FILE).symlink_to(snapshot / "blobs" / "gone")
+
+
+def _one_shard_of_two_without_an_index(snapshot: Path) -> None:
+    vae_dir = snapshot / "vae"
+    (vae_dir / _VAE_FILE).rename(vae_dir / "model-00001-of-00002.safetensors")
+
+
+def _an_index_naming_a_missing_shard(snapshot: Path) -> None:
+    weight_map = {"a.weight": _VAE_FILE, "b.weight": "model-00002-of-00002.safetensors"}
+    (snapshot / "vae" / _VAE_INDEX).write_text(json.dumps({"weight_map": weight_map}))
+
+
+def _an_index_cut_short(snapshot: Path) -> None:
+    (snapshot / "vae" / _VAE_INDEX).write_text('{"weight_map": {"a.weight"')
+
+
+def _an_index_without_a_weight_map(snapshot: Path) -> None:
+    (snapshot / "vae" / _VAE_INDEX).write_text('{"metadata": {"total_size": 1}}')
+
+
+def _an_index_whose_weight_map_is_a_list(snapshot: Path) -> None:
+    (snapshot / "vae" / _VAE_INDEX).write_text('{"weight_map": []}')
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _no_snapshot,
+        _snapshot_at_another_commit,
+        _only_a_sidecar,
+        _a_link_to_a_missing_blob,
+        _one_shard_of_two_without_an_index,
+        _an_index_naming_a_missing_shard,
+        _an_index_cut_short,
+        _an_index_without_a_weight_map,
+        _an_index_whose_weight_map_is_a_list,
+    ],
+)
+@pytest.mark.parametrize(("family", "repo_id", "pin"), _VAE_ONLY_CASES)
+def test_vae_only_reference_refuses_an_incomplete_cache_with_the_download_command(
+    fake_vae_only, family: str, repo_id: str, pin: str, damage: Any
+) -> None:
+    """Catches: an incomplete local VAE handed to mflux's resolver (whose last rule is a Hub
+    download) or to its loader (a ValueError or FileNotFoundError), a snapshot at another commit
+    taken for the pinned one, a `._` sidecar counted as the VAE file, an index never read; and a
+    refusal that does not say exactly what to download."""
     from mlx_taef.errors import TaefError
 
-    repo_cache = fake_flux3_vae_only.cache / "models--black-forest-labs--flux-3-image-klein"
-    pinned = repo_cache / "snapshots" / _FLUX3_KLEIN_PIN
-    if other_revision is None:
-        shutil.move(str(pinned), str(repo_cache / "moved-away"))
-    else:
-        pinned.rename(repo_cache / "snapshots" / other_revision)
+    damage(_hf_cache_snapshot(fake_vae_only.cache, repo_id, pin))
 
-    with pytest.raises(
-        TaefError, match=r"(?s)black-forest-labs/flux-3-image-klein.*8454017f.*download"
-    ):
-        bench._prep_full_vae_flux3(
-            mx.zeros((1, 6, 128)),
-            32,
-            48,
-            family="flux3-image-klein",
-            quantize=None,
-            source="vae-only",
-        )
-    assert fake_flux3_vae_only.events == []
+    with pytest.raises(TaefError) as refusal:
+        _prep_vae_only(family)
+
+    assert f'hf download {repo_id} --revision {pin} --include "vae/*"' in str(refusal.value)
+    assert fake_vae_only.events == []
+
+
+@pytest.mark.parametrize(
+    "damage", [_an_index_naming_a_missing_shard, _one_shard_of_two_without_an_index]
+)
+def test_vae_only_refusal_names_the_shard_that_is_missing(fake_vae_only, damage: Any) -> None:
+    """Catches: a refusal that blames the whole VAE when one shard of it is missing."""
+    from mlx_taef.errors import TaefError
+
+    damage(fake_vae_only.root)
+
+    with pytest.raises(TaefError, match=r"model-00002-of-00002\.safetensors"):
+        _prep_vae_only("flux2-klein")
+
+
+@pytest.mark.parametrize(("family", "repo_id", "pin"), _VAE_ONLY_CASES)
+def test_vae_only_reference_accepts_a_complete_sharded_vae(
+    fake_vae_only, family: str, repo_id: str, pin: str
+) -> None:
+    """Catches: any index refused, also one whose shards are all there."""
+    vae_dir = _hf_cache_snapshot(fake_vae_only.cache, repo_id, pin) / "vae"
+    (vae_dir / "model-00001-of-00002.safetensors").write_bytes(b"first shard")
+    (vae_dir / "model-00002-of-00002.safetensors").write_bytes(b"second shard")
+    _an_index_naming_a_missing_shard(vae_dir.parent)
+
+    info = _prep_vae_only(family).reference_info
+
+    assert info["vae_files_sha256"] == {
+        f"vae/{_VAE_FILE}": _FAKE_VAE_SHA256,
+        "vae/model-00001-of-00002.safetensors": hashlib.sha256(b"first shard").hexdigest(),
+        "vae/model-00002-of-00002.safetensors": hashlib.sha256(b"second shard").hexdigest(),
+    }
+
+
+def test_vae_only_reference_accepts_a_complete_numbered_set_without_an_index(
+    fake_vae_only,
+) -> None:
+    """Catches: a numbered set counted wrong (from 0, or one too many), so a complete sharded
+    VAE is refused."""
+    _one_shard_of_two_without_an_index(fake_vae_only.root)
+    (fake_vae_only.root / "vae" / "model-00002-of-00002.safetensors").write_bytes(b"second shard")
+
+    info = _prep_vae_only("flux2-klein").reference_info
+
+    assert info["vae_files_sha256"] == {
+        "vae/model-00001-of-00002.safetensors": _FAKE_VAE_SHA256,
+        "vae/model-00002-of-00002.safetensors": hashlib.sha256(b"second shard").hexdigest(),
+    }
+
+
+def test_vae_only_reference_ignores_the_sidecar_of_an_index(fake_vae_only) -> None:
+    """Catches: the macOS `._` file next to an index read as an index of its own, so a complete
+    VAE copied from another disk is refused."""
+    (fake_vae_only.root / "vae" / f"._{_VAE_INDEX}").write_bytes(b"\x00\x05\x16\x07\xff\xfe")
+
+    info = _prep_vae_only("flux2-klein").reference_info
+
+    assert info["vae_files_sha256"] == {f"vae/{_VAE_FILE}": _FAKE_VAE_SHA256}
+
+
+@pytest.mark.parametrize(("family", "repo_id", "pin"), _VAE_ONLY_CASES)
+def test_vae_only_reference_refuses_a_repo_mflux_does_not_pin(
+    fake_vae_only, monkeypatch: pytest.MonkeyPatch, family: str, repo_id: str, pin: str
+) -> None:
+    """Catches: a repo without a pin loaded from whichever snapshot the cache holds."""
+    from mflux.models.common.resolution.model_revisions import ModelRevisions
+
+    from mlx_taef.errors import TaefError
+
+    monkeypatch.delitem(ModelRevisions.PINNED, repo_id)
+
+    with pytest.raises(TaefError, match=f"pins no revision for '{repo_id}'"):
+        _prep_vae_only(family)
+    assert fake_vae_only.events == []
+
+
+@pytest.fixture(scope="session")
+def real_load_single_local() -> Any:
+    """The installed WeightLoader.load_single_local, taken before any function-scoped guard
+    replaces it."""
+    from mflux.models.common.weights.loading.weight_loader import WeightLoader
+
+    return WeightLoader.__dict__["load_single_local"].__func__
+
+
+def _save_tiny_vae(snapshot: Path, value: float) -> None:
+    """One small bf16 tensor saved the way mflux saves a model, so mflux's real loader reads it
+    without the full FLUX.2 key mapping."""
+    import mlx.core as mx
+
+    (snapshot / "vae").mkdir(parents=True, exist_ok=True)
+    mx.save_safetensors(
+        str(snapshot / "vae" / _VAE_FILE),
+        {"w": mx.full((2,), value, dtype=mx.bfloat16)},
+        metadata={"mflux_version": "0.24.0", "quantization_level": "None"},
+    )
+
+
+@pytest.mark.parametrize(("family", "repo_id", "pin"), _VAE_ONLY_CASES)
+def test_vae_only_reference_loads_the_pinned_snapshot_through_mflux_own_loader(
+    real_load_single_local: Any,
+    real_apply_and_quantize_single: Any,
+    vae_cache: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    family: str,
+    repo_id: str,
+    pin: str,
+) -> None:
+    """Catches: a same-named folder in the working directory, or a newer snapshot of the same
+    repo, loaded instead of the pinned commit (mflux's resolver prefers the folder), and a record
+    that names another revision than the one loaded. Loader and applier are mflux's own."""
+    import mflux.models.flux2.model.flux2_vae.vae as vae_module
+    import mlx.core as mx
+    import mlx.nn as nn
+    import scripts.bench_decode as bench
+    from mflux.models.common.weights.loading.weight_applier import WeightApplier
+    from mflux.models.common.weights.loading.weight_loader import WeightLoader
+
+    class _TinyVae(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = mx.zeros((2,))
+
+    monkeypatch.setattr(WeightLoader, "load_single_local", staticmethod(real_load_single_local))
+    monkeypatch.setattr(
+        WeightApplier, "apply_and_quantize_single", staticmethod(real_apply_and_quantize_single)
+    )
+    monkeypatch.setattr(vae_module, "Flux2VAE", _TinyVae)
+    pinned = _hf_cache_snapshot(vae_cache, repo_id, pin)
+    _save_tiny_vae(pinned, 3.0)
+    _save_tiny_vae(_hf_cache_snapshot(vae_cache, repo_id, "0" * 40), 5.0)
+    _save_tiny_vae(tmp_path / "cwd" / repo_id, 7.0)
+    monkeypatch.chdir(tmp_path / "cwd")
+
+    if family == "flux2-klein":
+        vae, facts = bench._load_flux2_vae_only()
+    else:
+        vae, facts = bench._load_flux3_vae_only(family)
+
+    assert vae.w.tolist() == [3.0, 3.0]
+    assert facts["revision"] == pin
+    saved = (pinned / "vae" / _VAE_FILE).read_bytes()
+    assert facts["vae_files_sha256"] == {f"vae/{_VAE_FILE}": hashlib.sha256(saved).hexdigest()}
 
 
 @pytest.mark.parametrize("bits", [4, 8])
@@ -1498,32 +1686,53 @@ def test_single_component_apply_matches_the_initializer_apply_for_a_bf16_vae(
     assert mx.array_equal(via_single.proj.bias, via_initializer.proj.bias).item()
 
 
-def test_flux3_vae_only_records_the_resolved_revision_not_the_pin(
-    fake_flux3_vae_only, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(("family", "repo_id", "pin"), _VAE_ONLY_CASES)
+def test_vae_only_reference_records_the_dtypes_its_weights_really_have(
+    fake_vae_only, family: str, repo_id: str, pin: str
 ) -> None:
-    """Catches: the record copying mflux's pin instead of naming the folder mflux resolved and
-    loaded from, so a load from another snapshot would still claim the pinned commit."""
+    """Catches: a record that assumes bf16 because nothing was quantized, when the loaded VAE
+    also holds float32 weights."""
+    fake_vae_only.vae_dtypes = ("float32", "bfloat16")
+
+    info = _prep_vae_only(family).reference_info
+
+    assert info["weight_dtypes"] == ["bfloat16", "float32"]
+    assert info["quantize"] is None
+
+
+@pytest.mark.parametrize("family", ["flux2-klein", "flux3-image-klein", "flux3-image-klein-base"])
+def test_full_model_reference_records_the_dtypes_its_weights_really_have(
+    fake_reference, family: str
+) -> None:
+    """Catches: the dtypes recorded for the VAE-only reference alone, or only one dtype of a
+    quantized VAE (packed uint32 weights next to bf16 scales)."""
     import mlx.core as mx
     import scripts.bench_decode as bench
-    from mflux.models.common.resolution.path_resolution import PathResolution
 
-    other = tmp_path / "models--x" / "snapshots" / ("1" * 40)
-    (other / "vae").mkdir(parents=True)
-    (other / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"other bytes")
-    monkeypatch.setattr(PathResolution, "resolve", staticmethod(lambda **kwargs: other))
+    fake_reference.vae_dtypes = ("uint32", "bfloat16")
+    latent = mx.zeros((1, 6, 128))
+    if family == "flux2-klein":
+        thunk = bench._prep_full_vae_flux2(latent, 32, 48, quantize=4)
+    else:
+        thunk = bench._prep_full_vae_flux3(latent, 32, 48, family=family, quantize=4)
 
-    thunk = bench._prep_full_vae_flux3(
-        mx.zeros((1, 6, 128)),
-        32,
-        48,
-        family="flux3-image-klein",
-        quantize=None,
-        source="vae-only",
-    )
+    assert thunk.reference_info["weight_dtypes"] == ["bfloat16", "uint32"]
+    assert thunk.reference_info["quantize"] == 4
 
-    info = thunk.reference_info  # type: ignore[attr-defined]
-    assert info["revision"] == "1" * 40
-    assert info["revision_pinned"] == _FLUX3_KLEIN_PIN
-    assert info["vae_files_sha256"] == {
-        "vae/diffusion_pytorch_model.safetensors": hashlib.sha256(b"other bytes").hexdigest()
-    }
+
+def test_weight_dtypes_are_read_from_a_real_quantized_module() -> None:
+    """Catches: a walk that stops at the top level of a real `nn.Module` tree, or MLX dtype names
+    recorded with their module prefix (`mlx.core.bfloat16`)."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    import scripts.bench_decode as bench
+
+    vae = nn.Module()
+    vae.attention = nn.Linear(64, 64)
+    vae.attention.set_dtype(mx.bfloat16)
+    vae.mean = mx.zeros((4,), dtype=mx.float32)
+    nn.quantize(vae, bits=4)
+
+    info = bench._reference_info(vae, family="flux2-klein", quantize=4)
+
+    assert info["weight_dtypes"] == ["bfloat16", "float32", "uint32"]

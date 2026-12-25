@@ -17,16 +17,21 @@ for FLUX.2 Klein, the capture's own precision for FLUX 3), and the reference uni
 family, precision, VAE decode mode and source it actually ran with. A bf16 reference loads only
 the VAE files and records `source: vae-only`: for FLUX.2 Klein the file in
 `black-forest-labs/FLUX.2-klein-4B` (`vae/*.safetensors`, the same file the base 4B checkpoint
-ships), for FLUX 3 the checkpoint's own `vae/*` files. A quantized reference builds the whole
-mflux model (`Flux3Klein` with the checkpoint's config for FLUX 3) and records
+ships), for FLUX 3 the checkpoint's own `vae/*` files. Those files must already be in the local
+Hugging Face cache at the commit mflux pins: such a reference never downloads, and when a file is
+missing the error names the `hf download` command that fetches it. A quantized reference builds
+the whole mflux model (`Flux3Klein` with the checkpoint's config for FLUX 3) and records
 `source: full-model`; `--flux3-reference full-model` builds the whole FLUX 3 model at bf16 too.
 
 Every unit writes its PNG and result JSON the moment it finishes. A re-run reuses a unit only
-when its result is `ok` for this latent and was measured by the same git commit, mflux and MLX,
-and reuses the reference unit only when its recorded precision and source are the ones this
-run's flags resolve to; the report's `rerun` names every unit decoded again and why. Images are PNG so no codec sits
-between the decoders and the scores. Every result JSON carries the evidence record: MLX, mflux
-and mlx-taef versions, hardware, UTC date, git commit, and the dirty flag with the dirty files.
+when its result is `ok` for this latent and was measured by the same git commit, mflux and MLX
+with the same uncommitted changes (both trees clean, or the same changed content), and when its
+image is the one the result recorded (`image_sha256`). It reuses the reference unit only when its
+recorded precision and source are the ones this run's flags resolve to; the report's `rerun`
+names every unit decoded again and why. Images are PNG so no codec sits between the decoders and
+the scores. Every result JSON carries the evidence record: MLX, mflux
+and mlx-taef versions, hardware, UTC date, git commit, and the dirty flag with the dirty files and
+a digest of their content.
 
 One model per (latent, condition) subprocess; results are keyed on the latent's sha256, so
 pointing the script at a different latent never re-scores another latent's images. Several
@@ -47,7 +52,7 @@ Usage:
     uv run python scripts/ab_taef2_bn_domain.py --out-dir _artifacts/ab_taef2_bn_domain
         --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors
         --latent _artifacts/flux3/flux3_image_klein.safetensors
-    # bf16 FLUX.2 Klein reference: needs only the FLUX.2-klein-4B VAE file
+    # bf16 FLUX.2 Klein reference: needs only the FLUX.2-klein-4B VAE file, already downloaded
     uv run python scripts/ab_taef2_bn_domain.py --out-dir _artifacts/ab_taef2_bn_domain
         --latent tests/fixtures/showcase_latents/flux2_klein_base_4b.safetensors
         --reference-quantize bf16
@@ -73,9 +78,16 @@ CONDITIONS = ("vanilla_vae", "bn_inverse", "identity")
 _TAEF2_CONDITIONS = ("bn_inverse", "identity")
 _WORKER_TIMEOUT_S = {"vanilla_vae": 1500, "bn_inverse": 300, "identity": 300}
 # Every worker bounds MLX's retained-buffer pool through the watchdog, which counts the pool
-# toward its ceiling and records the bound. The full-VAE arm runs under a 12 GB wired cap and
-# peaks near 2.8 GiB, so 6 GiB holds that decode's freed transients with room to spare; the
-# TAEF2 arms need far less.
+# toward its ceiling and records the bound. Every full-VAE arm runs under the same limits, the one
+# that builds the whole FLUX 3 model (`--flux3-reference full-model`) included: a 12 GB wired cap,
+# the bound below, and the watchdog's ceiling.
+# Peaks in the committed records (`_artifacts/ab_taef2_bn_domain/`), full-VAE arms:
+# - active plus cache (`watchdog_observed`), bf16, 512x512: FLUX.2 Klein from its VAE file 1.75 and
+#   1.81 GiB, FLUX 3 from its VAE files 2.07 GiB, FLUX 3 from the whole model 1.69 GiB;
+# - active alone (`process_peak_memory_gb`), FLUX.2 Klein model at 4 bits: 1.889 GiB at 512x512,
+#   2.555 GiB at 768x512.
+# So 6 GiB holds a decode's freed transients with room to spare. The TAEF2 arms need far less:
+# 0.59 GiB active plus cache at 512x512, 0.83 GiB active at 768x512.
 _CACHE_LIMIT_BYTES = {
     "vanilla_vae": 6 * 1024**3,
     "bn_inverse": 2 * 1024**3,
@@ -119,7 +131,8 @@ def _sha256(path: Path) -> str:
 
 
 # A finished unit is reused only when it was measured by the same code: same commit, same mflux,
-# same MLX. Anything else (including a result that predates these fields) is measured again.
+# same MLX, same uncommitted changes (`_source_state`). Anything else (including a result that
+# predates these fields) is measured again.
 _FRESHNESS_KEYS = ("git_commit", "mflux", "mlx")
 
 
@@ -190,6 +203,22 @@ def _reference_change(recorded: dict[str, Any], requested: dict[str, Any]) -> st
     return "reference " + ", ".join(changes) if changes else None
 
 
+def _source_state(environment: dict[str, Any]) -> str | None:
+    """One value for the source a record was measured with; None when it cannot be known.
+
+    `clean`, or `uncommitted <digest>`. A dirty record without a digest (older records, an
+    unreadable file) and an environment without git are unknown, never clean.
+    """
+    if environment.get("git_commit") is None:
+        return None
+    dirty, digest = environment.get("git_dirty"), environment.get("git_dirty_digest")
+    if dirty is False:
+        return "clean"
+    if dirty is True and digest is not None:
+        return f"uncommitted {digest}"
+    return None
+
+
 def _rerun_reason(
     out_dir: Path,
     latent_stem: str,
@@ -201,8 +230,13 @@ def _rerun_reason(
 ) -> str | None:
     """Why `condition` must run (again) in `out_dir`; None when its result can be reused.
 
-    With `reference`, a `vanilla_vae` result that records its reference is reused only when that
-    reference has the precision and source this request resolves to.
+    Reuse needs the same commit, mflux and MLX, and the same source: both trees clean, or both
+    with the same uncommitted content (`_source_state`). It also needs the image the result was
+    written with: a result without `image_sha256`, or with another digest than the image file
+    has, runs again, and so does one whose image cannot be read.
+
+    With `reference`, a `vanilla_vae` result is reused only when it records a reference with the
+    precision and source this request resolves to.
     """
     path = _unit_result_path(out_dir, latent_stem, condition)
     if not path.exists():
@@ -215,23 +249,65 @@ def _rerun_reason(
         return f"status {result.get('status')!r}"
     if result.get("latent_sha256") != latent_sha256:
         return "result is for a different latent"
-    if not _unit_image_path(out_dir, latent_stem, condition).exists():
+    image_path = _unit_image_path(out_dir, latent_stem, condition)
+    if not image_path.exists():
         return "image missing"
+    try:
+        recorded_image, image = result.get("image_sha256"), _sha256(image_path)
+    except OSError:
+        return "image unreadable"
+    if recorded_image != image:
+        return f"image sha256 {recorded_image or 'unrecorded'} -> {image}"
     recorded = result.get("environment") or {}
     stale = [
         f"{key} {recorded.get(key)} -> {current.get(key)}"
         for key in _FRESHNESS_KEYS
         if recorded.get(key) != current.get(key)
     ]
+    old_state, new_state = _source_state(recorded), _source_state(current)
+    if old_state is None or old_state != new_state:
+        stale.append(f"source {old_state or 'unknown'} -> {new_state or 'unknown'}")
     if stale:
         return "measured with " + ", ".join(stale)
-    if condition == "vanilla_vae" and reference is not None and "reference" in result:
+    if condition == "vanilla_vae" and reference is not None:
+        if not result.get("reference"):
+            return "reference unrecorded"
         try:
             requested = _requested_reference(reference)
         except TaefError as exc:
             return f"reference not resolved: {exc}"
         return _reference_change(result["reference"], requested)
     return None
+
+
+def _unreadable_source(units: dict[str, dict[str, Any]]) -> list[str]:
+    """The units whose commit is known but whose source state is not.
+
+    Two such units may have run different code, and nothing in their records would show it.
+    """
+    environments = {condition: unit.get("environment") or {} for condition, unit in units.items()}
+    return [
+        condition
+        for condition, environment in environments.items()
+        if environment.get("git_commit") is not None and _source_state(environment) is None
+    ]
+
+
+def _mixed_code(units: dict[str, dict[str, Any]]) -> str | None:
+    """What each unit was measured with, when the units disagree; None when they all agree.
+
+    The units' records are compared with each other: commit, mflux, MLX and source state. Units
+    that all ran without git agree: there is nothing to tell them apart.
+    """
+    measured_with = {}
+    for condition, unit in units.items():
+        environment = unit.get("environment") or {}
+        facts = [f"{key} {environment.get(key)}" for key in _FRESHNESS_KEYS]
+        facts.append(f"source {_source_state(environment) or 'unknown'}")
+        measured_with[condition] = ", ".join(facts)
+    if len(set(measured_with.values())) == 1:
+        return None
+    return "; ".join(f"{condition}: {facts}" for condition, facts in measured_with.items())
 
 
 def _pending_units(
@@ -242,7 +318,7 @@ def _pending_units(
     current: dict[str, Any],
     reference: _ReferenceRequest | None = None,
 ) -> list[str]:
-    """Conditions still to run: no fresh `ok` result with its image yet for this exact latent.
+    """Conditions still to run: no fresh `ok` result with its own image for this exact latent.
 
     With `reference`, a reference unit built at another precision or source is still to run.
     """
@@ -380,6 +456,7 @@ def _save_png(image_uint8_nhwc: Any, target: Path) -> None:
     from PIL import Image
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    target.unlink(missing_ok=True)  # an image that cannot be opened is replaced, not written over
     Image.fromarray(np.array(image_uint8_nhwc[0])).save(target, "PNG")
 
 
@@ -394,6 +471,12 @@ def _worker_main(args: argparse.Namespace) -> int:
     abort_path = args.out_dir / f"{stem}.{condition}.abort.json"
     args.out_dir.mkdir(parents=True, exist_ok=True)
     abort_path.unlink(missing_ok=True)
+    # Read before the decode: a file edited while this unit runs is not what it measured. The
+    # module with the unpack and batch-norm step is loaded first, so that an edit to it after
+    # this reading does not reach the decode. Loading it allocates no MLX memory.
+    import mlx_taef.integrations.mflux  # noqa: F401
+
+    environment = _environment()
 
     installed_cap_gb = _install_worker_limits(condition)
 
@@ -449,12 +532,13 @@ def _worker_main(args: argparse.Namespace) -> int:
     if reference is not None:
         result["reference"] = reference
     result["latent_metadata"] = _latent_metadata(args.latent)
-    result["environment"] = _environment()
+    result["environment"] = environment
     result_path.write_text(
         json.dumps(
             {
                 **result,
                 "image": image_path.name,
+                "image_sha256": _sha256(image_path),
                 # Whole-unit wall clock and whole-process peak (load + decode + PNG write); the
                 # decode-only figures live in the showcase report.
                 "unit_wall_s": round(time.perf_counter() - started, 3),
@@ -556,13 +640,54 @@ def _porcelain_z_paths(status: str) -> list[str]:
     return paths
 
 
+def _dirty_digest(files: list[str]) -> str | None:
+    """sha256 over the path and content of every uncommitted file; None when one is unreadable.
+
+    `files` are paths as `git status` names them. A path that is gone (a deletion, the old name
+    of a rename) counts as missing, not as empty. An untracked folder is one `dir/` entry there,
+    so git lists the files in it, without the ignored ones. Only names and content count, so
+    staging a change keeps the digest. git's paths start at its top level; in a checkout nested
+    inside another repository they name other files than ours, so there is no digest (None).
+    """
+    import hashlib
+
+    from scripts import run_showcase
+
+    top = run_showcase._git_stdout("rev-parse", "--show-toplevel")
+    if top is None or Path(top.removesuffix("\n")).resolve() != run_showcase._REPO_ROOT.resolve():
+        return None
+    paths: set[str] = set()
+    for name in files:
+        if not name.endswith("/"):
+            paths.add(name)
+            continue
+        listed = run_showcase._git_stdout(
+            "ls-files", "--others", "--exclude-standard", "-z", "--", name
+        )
+        if listed is None:
+            return None
+        paths.update(path for path in listed.split("\0") if path)
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        try:
+            content = _sha256(run_showcase._REPO_ROOT / path)
+        except (FileNotFoundError, NotADirectoryError):
+            content = "missing"
+        except OSError:
+            return None
+        digest.update(f"{path}\0{content}\0".encode())
+    return digest.hexdigest()
+
+
 def _environment() -> dict[str, Any]:
     """The evidence record every result JSON carries.
 
     MLX, mflux and mlx-taef versions, hardware, the UTC date, the git commit, and the dirty flag
-    with its file list. Dirty is judged over the source paths run_showcase uses (`git_dirty_scope`):
-    the harnesses rewrite tracked files under `_artifacts/` while they run. Without git the commit
-    and dirty fields are None (unknown), never a clean reading.
+    with its file list and a digest of those files' content (`git_dirty_digest`, None when the tree
+    is clean or the content cannot be told, see `_dirty_digest`). Dirty is judged over the source
+    paths run_showcase uses (`git_dirty_scope`): the harnesses rewrite tracked files under
+    `_artifacts/` while they run. New files count whatever `status.showUntrackedFiles` says.
+    Without git the commit and dirty fields are None (unknown), never a clean reading.
     """
     from scripts import run_showcase
 
@@ -579,17 +704,24 @@ def _environment() -> dict[str, Any]:
     commit = run_showcase._git_stdout("rev-parse", "HEAD")
     env["git_commit"] = (commit.strip() or None) if commit is not None else None
     status = run_showcase._git_stdout(
-        "status", "--porcelain", "-z", "--", *run_showcase._SOURCE_PATHS
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+        "--",
+        *run_showcase._SOURCE_PATHS,
     )
     files = None if status is None else _porcelain_z_paths(status)
     env["git_dirty"] = None if files is None else bool(files)
     env["git_dirty_files"] = files
+    env["git_dirty_digest"] = _dirty_digest(files) if files else None
     env["git_dirty_scope"] = list(run_showcase._SOURCE_PATHS)
     return env
 
 
-def _staging_dir(out_dir: Path, latent_sha256: str) -> Path:
-    return out_dir / f".staging-{latent_sha256[:12]}"
+def _staging_dir(out_dir: Path, stem: str, latent_sha256: str) -> Path:
+    """One folder per latent file, same bytes or not: `_publish` moves everything in it."""
+    return out_dir / f".staging-{stem}-{latent_sha256[:12]}"
 
 
 def _is_published(
@@ -602,8 +734,11 @@ def _is_published(
 ) -> bool:
     """True when `out_dir` holds a complete, scored result for this latent, measured fresh.
 
-    Fresh: every unit was measured by the current git commit, mflux and MLX, and (with
-    `reference`) the reference unit was built at the precision and source this run asks for.
+    Fresh: every unit was measured by the current git commit, uncommitted changes, mflux and MLX,
+    and (with `reference`) the reference unit was built at the precision and source this run asks for.
+    Every unit has the image it was written with. The report is not compared with the units:
+    `_publish` removes the old one before it replaces any file, so a report that is there was
+    published with them.
     """
     try:
         report = json.loads((out_dir / f"{stem}.report.json").read_text())
@@ -614,11 +749,12 @@ def _is_published(
     )
 
 
-def _publish(staging: Path, out_dir: Path) -> None:
-    """Move the staged files over: images, then unit results, then the report.
+def _publish(staging: Path, out_dir: Path, stem: str) -> None:
+    """Remove the old report, then move the staged files over: images, unit results, the report.
 
-    `_is_published` needs the report, every unit result and every image, so whichever move an
-    interrupt lands on, `--out-dir` cannot read as complete before it is.
+    `_is_published` needs the report, every unit result and every image. With the old report
+    gone first and the new one moved last, whichever step an interrupt lands on, `--out-dir`
+    cannot read as complete before it is, also when it held an older result.
     """
 
     def _order(path: Path) -> int:
@@ -626,6 +762,7 @@ def _publish(staging: Path, out_dir: Path) -> None:
             return 0
         return 2 if path.name.endswith(".report.json") else 1
 
+    (out_dir / f"{stem}.report.json").unlink(missing_ok=True)
     for path in sorted(staging.iterdir(), key=lambda p: (_order(p), p.name)):
         path.replace(out_dir / path.name)
     staging.rmdir()
@@ -642,11 +779,13 @@ def _recover_into_staging(
 ) -> dict[str, str]:
     """Copy back what an interrupted publish already moved, so the run resumes without decoding.
 
-    A unit whose staged result lost its image had that image published (the worker writes the
-    image first, and publishing moves images first); a staged image that is still there is
-    never replaced. A unit with nothing staged is taken from `--out-dir` only when its
-    published result is for this exact latent and was measured by the current commit, mflux
-    and MLX (and, for the reference, at the precision and source `reference` resolves to).
+    Publishing moves images first, so a staged result without its image may find it in
+    `--out-dir`. The published image is copied back only when it has the digest the staged result
+    records: another run may have published one under the same name, and one that cannot be read
+    has no digest. A staged image that is still there is not replaced by it. A unit that cannot
+    be reused as staged is taken from `--out-dir`, result and image together, only when
+    `_rerun_reason` finds nothing against it there: same latent, its own image, current source,
+    mflux and MLX (and, for the reference, the precision and source `reference` resolves to).
     Returns, for every unit still to run that has a prior result, why: the reason from the
     published result when nothing is staged, else from the staged one. A unit never measured
     is not listed.
@@ -663,13 +802,19 @@ def _recover_into_staging(
             out_dir, stem, latent_sha256=latent_sha256, current=current, reference=reference
         ):
             shutil.copy2(_unit_result_path(out_dir, stem, condition), staged_result)
+            staged_image.unlink(missing_ok=True)  # it may be there and not open for writing
             shutil.copy2(published_image, staged_image)
         elif staged_result.exists() and published_image.exists() and not staged_image.exists():
             try:
                 staged = json.loads(staged_result.read_text())
-            except json.JSONDecodeError:
+                published_sha256 = _sha256(published_image)
+            except (OSError, json.JSONDecodeError):
                 continue
-            if staged.get("status") == "ok" and staged.get("latent_sha256") == latent_sha256:
+            if (
+                staged.get("status") == "ok"
+                and staged.get("latent_sha256") == latent_sha256
+                and staged.get("image_sha256") == published_sha256
+            ):
                 shutil.copy2(published_image, staged_image)
     reasons: dict[str, str] = {}
     for condition in CONDITIONS:
@@ -729,13 +874,17 @@ def _run_latent(
 ) -> int:
     """Run the pending units in a staging directory; publish into `out_dir` only as a whole.
 
-    `out_dir` may already hold another latent's results under the same file names. Units are
-    therefore written to `.staging-<sha>` and moved over in one step after every unit succeeded
-    and the report was scored, so a failed or interrupted run never leaves an old report next to
-    images decoded from a different latent. A later run resumes from the staged units, reusing
-    only units measured by the current commit, mflux and MLX, and a reference unit only when it
-    was built at the precision and source this run asks for; the report's `rerun` names every
-    unit this run decoded again and why (a unit measured for the first time is not listed).
+    `out_dir` may already hold another latent's results, or another reference's, under the same
+    file names. Units are therefore written to `.staging-<stem>-<sha>` and moved over only after
+    every unit succeeded and the report was scored. The old report is removed before the first
+    move, so a failed or interrupted run never leaves an old report next to images or unit
+    results of another run. A later run resumes from the staged units, reusing only units that
+    still have the image they were written with and were measured by the current source, mflux
+    and MLX, and a reference unit only when it was built at the precision and source this run
+    asks for; the report's `rerun` names every unit this run decoded again and why (a unit
+    measured for the first time is not listed).
+    When the code changed while the units ran, or a unit's uncommitted source could not be read,
+    nothing is published and the exit code is 1.
     """
     stem = latent.stem
     latent_sha256 = _sha256(latent)
@@ -751,7 +900,7 @@ def _run_latent(
         print(f"[skip] already measured for this latent: {report_path}", flush=True)
         return 0
 
-    staging = _staging_dir(out_dir, latent_sha256)
+    staging = _staging_dir(out_dir, stem, latent_sha256)
     staging.mkdir(exist_ok=True)
     rerun = _recover_into_staging(
         staging, out_dir, stem, latent_sha256, current=current, reference=reference
@@ -795,18 +944,35 @@ def _run_latent(
             return 1
         print(f"[end] {condition}", flush=True)
 
+    units = {c: json.loads(_unit_result_path(staging, stem, c).read_text()) for c in CONDITIONS}
+    unreadable = _unreadable_source(units)
+    if unreadable:
+        print(
+            f"[stop] the uncommitted source could not be read for {', '.join(unreadable)}, so the "
+            f"units may have run different code; nothing published, staged in {staging}. Running "
+            "again does not help by itself: commit the change, or remove what git cannot read",
+            flush=True,
+        )
+        return 1
+    mixed = _mixed_code(units)
+    if mixed is not None:
+        print(
+            f"[stop] the units were measured by different code, nothing published ({mixed}); "
+            f"staged in {staging}, run again to redo the outdated ones",
+            flush=True,
+        )
+        return 1
+
     report = {
         "latent": latent.name,
         "latent_sha256": latent_sha256,
-        "units": {
-            c: json.loads(_unit_result_path(staging, stem, c).read_text()) for c in CONDITIONS
-        },
+        "units": units,
         "rerun": rerun,
         **_score(staging, stem, with_lpips=not no_lpips),
         "environment": _environment(),
     }
     (staging / report_path.name).write_text(json.dumps(report, indent=2))
-    _publish(staging, out_dir)
+    _publish(staging, out_dir, stem)
     print(json.dumps({"scores": report["scores"], "verdict": report["verdict"]}, indent=2))
     print(f"[report] {report_path}", flush=True)
     return 0
@@ -829,7 +995,7 @@ def _build_argparser() -> argparse.ArgumentParser:
         default=None,
         help="Weight precision of the full-VAE reference (it also reaches the VAE's attention "
         "layers). Default: 4 bits for FLUX.2 Klein, the capture's own precision for FLUX 3. "
-        "bf16 for FLUX.2 Klein needs only the FLUX.2-klein-4B VAE file.",
+        "bf16 for FLUX.2 Klein needs only the FLUX.2-klein-4B VAE file, from the local cache.",
     )
     parser.add_argument(
         "--flux3-reference",
