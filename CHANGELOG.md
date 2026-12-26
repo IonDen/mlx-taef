@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Script in the repository (not the installed package): `scripts/bench_decoder_footprint.py`
+  measures the peak physical footprint macOS reports for a whole process that decodes one FLUX.2
+  latent, once with TAEF2 and once with the decoder of mflux's full VAE, each unit in a
+  fresh process.
+
 ### Changed
 - `scripts/ab_taef2_bn_domain.py`: a bf16 reference built from VAE files alone (loaders in
   `scripts/bench_decode.py`) now reads mflux's pinned snapshot in the local Hugging Face cache and

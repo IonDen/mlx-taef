@@ -556,13 +556,20 @@ def _pinned_vae_snapshot(repo_id: str) -> Path:
     return snapshot
 
 
-def _load_flux2_vae_only() -> tuple[Any, dict[str, Any]]:
+def _load_flux2_vae_only(
+    *, include_encoder: bool = True, hash_files: bool = True
+) -> tuple[Any, dict[str, Any]]:
     """Build a bf16 Flux2VAE from the Klein 4B VAE file alone, as mflux's Lens does.
 
     No transformer, no text encoder, and the low-memory strip decode `Flux2Klein` also sets.
     mflux's pinned snapshot must already be in the local cache (`_pinned_vae_snapshot`): this
     never downloads. The facts returned describe the bytes loaded: the snapshot revision,
     mflux's pin and each VAE file's sha256.
+
+    `include_encoder=False` leaves out the two parts only an encode uses, `encoder` and
+    `quant_conv`, before anything is evaluated: neither their initial arrays nor the file's ever
+    take memory. `hash_files=False` leaves `vae_files_sha256` out, for a caller that measures
+    this process and hashes the files afterwards.
     """
     import mlx.core as mx
     from mflux.models.common.resolution.model_revisions import ModelRevisions
@@ -578,33 +585,44 @@ def _load_flux2_vae_only() -> tuple[Any, dict[str, Any]]:
     root = _pinned_vae_snapshot(_FLUX2_VAE_REPO)
     vae_weights = WeightLoader.load_single_local(component=vae_component, root_path=root)
     vae = flux2_vae_module.Flux2VAE()
+    if not include_encoder:
+        # The applier skips the file's arrays for parts the model does not have.
+        del vae.encoder, vae.quant_conv
     vae.decode_mode = VAEBlockDecoder.LOW_MEMORY
     WeightApplier.apply_and_quantize_single(vae_weights, vae, vae_component, None)
     mx.eval(vae.parameters())
-    facts = {
+    facts: dict[str, Any] = {
         "revision": root.name,
         "revision_pinned": ModelRevisions.get(_FLUX2_VAE_REPO),
-        "vae_files_sha256": {
-            f.relative_to(root).as_posix(): sha256_file(f) for f in _vae_safetensors(root)
-        },
     }
+    if hash_files:
+        facts["vae_files_sha256"] = {
+            f.relative_to(root).as_posix(): sha256_file(f) for f in _vae_safetensors(root)
+        }
     return vae, facts
 
 
 def _prep_full_vae_flux2(
-    latent: Any, height: int, width: int, *, quantize: int | None = 4
+    latent: Any,
+    height: int,
+    width: int,
+    *,
+    quantize: int | None = 4,
+    include_encoder: bool = True,
+    hash_files: bool = True,
 ) -> _ReferenceThunk:
     """Construct full FLUX.2 Klein VAE + unpack (UN-timed); thunk decodes → NHWC uint8.
 
     `quantize` is the reference's weight precision. None (bf16) loads only the VAE file of
     `black-forest-labs/FLUX.2-klein-4B`, which must already be in the local cache; 4 or 8
     build `Flux2Klein` at that precision, which also reaches the VAE's attention Linear layers.
-    The default 4 is the precision the committed fixture was scored at.
+    The default 4 is the precision the committed fixture was scored at. `include_encoder` and
+    `hash_files` go to `_load_flux2_vae_only`, so they apply to the bf16 reference alone.
     """
     import mlx.core as mx
 
     if quantize is None:
-        vae, facts = _load_flux2_vae_only()
+        vae, facts = _load_flux2_vae_only(include_encoder=include_encoder, hash_files=hash_files)
         info = _reference_info(vae, family="flux2-klein", quantize=None, source="vae-only")
         info["repo_id"] = _FLUX2_VAE_REPO
         info["file_pattern"] = _FLUX2_VAE_FILE_PATTERN
