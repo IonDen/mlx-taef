@@ -39,9 +39,29 @@ SUPPORTED_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 # when that moves.
 MFLUX_FLOOR_MINOR = "0.24"
 
-# The uv every workflow installs before its frozen sync. Bump it together with the
-# `pip install uv==` lines in ci.yml and mflux-latest.yml.
+# The uv every workflow installs before its frozen sync. Bump it together with
+# `.github/requirements/uv.txt` and the two hashes below.
 UV_VERSION = "0.14.0"
+_UV_REQUIREMENTS = _REPO_ROOT / ".github" / "requirements" / "uv.txt"
+# The sha256 PyPI publishes for the wheels of that version the runners take: Linux x86_64
+# (manylinux2014) and macOS arm64.
+_UV_WHEEL_HASHES = (
+    "db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66",
+    "facb765f1064d5831935155ff350e181a691aeb57671edac3df03e4fc19c43ee",
+)
+# The command stands on its own line: `:all: ` in a plain one-line `run:` value reads as a YAML
+# mapping, and GitHub refuses the whole workflow.
+_UV_INSTALL = "pip install --require-hashes --only-binary :all: -r .github/requirements/uv.txt"
+_UV_INSTALL_STEP = ["- name: Install uv", "run: |", _UV_INSTALL]
+
+# A shell command or action that puts a uv on the runner: `<any tool> install` with uv among its
+# arguments, a pip install from a requirements file (it may name uv), Astral's action or
+# installer script, and uv replacing itself.
+_UV_INSTALLER = re.compile(
+    r"""\binstall\b[^;&|]*[\s"'=/]uv(?![\w.]|-(?!\d))"""
+    r"""|\bpip3?\s+install\b[^;&|]*\s(?:-r|--requirement)"""
+    r"""|setup-uv@|astral\.sh/uv|\buv\s+self\s+update\b"""
+)
 
 # The four mflux modules the floor guard must import, so a floor mflux that fails to import
 # turns the job red instead of letting the suite's `pytest.importorskip` skip the mflux tests.
@@ -172,6 +192,37 @@ def _step_indices(steps: list[list[str]], text: str) -> list[int]:
     return [i for i, step in enumerate(steps) if any(text in line for line in step)]
 
 
+def _uv_installs(text: str) -> list[str]:
+    """The stripped lines of `text` that install uv in any way `_UV_INSTALLER` knows, with
+    backslash continuations joined; comments and step names are skipped. It reads line by line,
+    not as YAML or shell: a folded `run: >` value or a shell variable can hide an install."""
+    joined = re.sub(r"\\\n\s*", "", text)
+    lines = [line.strip() for line in joined.splitlines()]
+    return [
+        line
+        for line in lines
+        if not line.startswith("#")
+        and not line.removeprefix("- ").startswith("name:")
+        and _UV_INSTALLER.search(line)
+    ]
+
+
+def _uv_install_faults(workflow: Path) -> list[str]:
+    """What is wrong with the way each job of `workflow` gets uv, one entry per job: every job
+    has `_UV_INSTALL_STEP`, unchanged and after the checkout that brings the requirements file,
+    and installs uv in no other way."""
+    faults = []
+    for job in _job_ids(workflow):
+        installs = _uv_installs("\n".join(_job_lines(job, workflow)))
+        steps = _job_steps(job, workflow)
+        checkouts = _step_indices(steps, "actions/checkout@")
+        if installs != [_UV_INSTALL]:
+            faults.append(f"{job} installs uv with {installs}")
+        elif not checkouts or _UV_INSTALL_STEP not in steps[checkouts[0] + 1 :]:
+            faults.append(f"{job} changes the install step or runs it before the checkout")
+    return faults
+
+
 def _runs_on(job_id: str) -> str:
     runs_on = [line for line in _job_lines(job_id) if line.startswith("runs-on:")]
     assert len(runs_on) == 1, runs_on
@@ -195,16 +246,13 @@ def _pytest_step(job_id: str, workflow: Path | None = None) -> list[str]:
     return steps[found[0]]
 
 
-def _floor_guard() -> tuple[str, str]:
-    """The floor job's guard program (the lines between the `python -c '` line and the first
-    line that starts with `'`, dedented) and that closing line, stripped."""
-    block = _job_block(_MFLUX_FLOOR_JOB)
-    openings = [i for i, line in enumerate(block) if line.rstrip().endswith("python -c '")]
-    assert len(openings) == 1, f"expected one `python -c '` line in the job, got {openings}"
-    rest = block[openings[0] + 1 :]
-    closings = [i for i, line in enumerate(rest) if line.strip().startswith("'")]
-    assert closings, "the guard program never closes its quote"
-    return textwrap.dedent("\n".join(rest[: closings[0]])), rest[closings[0]].strip()
+def _floor_guard() -> tuple[int, str, str]:
+    """(step index, program, closing line) of the floor job's one inline program that imports
+    mflux, as `_inline_programs` reads them."""
+    programs = _inline_programs(_MFLUX_FLOOR_JOB, _CI_WORKFLOW)
+    guards = [found for found in programs if "import mflux" in found[1]]
+    assert len(guards) == 1, f"expected one program that imports mflux in the job: {programs}"
+    return guards[0]
 
 
 class _StubModule(types.ModuleType):
@@ -237,7 +285,7 @@ def _run_floor_guard(
     monkeypatch: pytest.MonkeyPatch, mflux_version: str, pillow_version: str = "13.0.0"
 ) -> list[str]:
     """Execute the floor guard program as `python -c` would; see `_exec_program`."""
-    program, _ = _floor_guard()
+    _, program, _ = _floor_guard()
     return _exec_program(
         monkeypatch, program, mflux_version, pillow_version, "<ci.yml floor guard>"
     )
@@ -408,21 +456,150 @@ def test_ci_uv_sync_commands_are_frozen() -> None:
     assert all("--frozen" in command for command in sync_commands)
 
 
-def test_ci_every_job_installs_the_pinned_uv() -> None:
-    """The frozen sync only pins what uv installs, not uv itself: an unpinned `pip install uv`
-    lets a new uv release change how the lockfile is read under every job. The one-line bug
-    this catches: dropping or changing the `==UV_VERSION` pin on any job's `pip install uv`
-    line, or a job that installs uv twice."""
-    jobs = _job_ids()
-    workflow_installs = [
-        line.strip() for line in _CI_WORKFLOW.read_text().splitlines() if "pip install uv" in line
-    ]
+@pytest.mark.parametrize(
+    "workflow", [_CI_WORKFLOW, _MFLUX_LATEST_WORKFLOW], ids=["ci", "mflux-latest"]
+)
+def test_every_job_installs_uv_once_with_the_hash_check(workflow: Path) -> None:
+    """The frozen sync pins what uv installs, not uv itself; the version and the hashes of uv
+    sit in one requirements file. The one-line bug this catches: a job that installs uv by
+    version alone, without `--require-hashes`, in another way, twice, or not at all."""
+    assert _job_ids(workflow), f"{workflow.name} declares no jobs"
+    assert _uv_install_faults(workflow) == []
+    # The same count over the whole file: a job the readers miss would hide its install.
+    assert len(_uv_installs(workflow.read_text())) == len(_job_ids(workflow))
 
-    assert jobs, "ci.yml declares no jobs"
-    for job in jobs:
-        installs = [line for line in _job_lines(job) if "pip install uv" in line]
-        assert installs == [f"run: pip install uv=={UV_VERSION}"], (job, installs)
-    assert len(workflow_installs) == len(jobs), workflow_installs
+
+def _uv_requirement(text: str) -> list[list[str]]:
+    """The words of each line of a requirements file, those after the first in sorted order:
+    pip does not care which hash comes first. Comments are left out and backslash continuations
+    joined."""
+    lines = [shlex.split(line, comments=True) for line in text.replace("\\\n", " ").splitlines()]
+    return [[line[0], *sorted(line[1:])] for line in lines if line]
+
+
+_PINNED_UV_REQUIREMENT = [
+    [f"uv=={UV_VERSION}", *sorted(f"--hash=sha256:{digest}" for digest in _UV_WHEEL_HASHES)]
+]
+
+
+def test_the_uv_requirement_is_the_pinned_version_with_the_runners_wheel_hashes() -> None:
+    """The one-line bug this catches: another uv version in the file, a hash dropped (the runner
+    of that platform cannot install uv), a changed or an extra hash, or a second line such as
+    `--extra-index-url` or another package."""
+    assert _uv_requirement(_UV_REQUIREMENTS.read_text()) == _PINNED_UV_REQUIREMENT
+
+
+_LINUX_HASH, _MACOS_HASH = (f"--hash=sha256:{digest}" for digest in _UV_WHEEL_HASHES)
+
+
+def test_the_order_of_the_uv_hashes_does_not_matter() -> None:
+    """pip takes the hashes as a set. The one-line bug this catches: the hashes compared in the
+    order they are written, so a harmless swap turns the suite red."""
+    swapped = f"uv=={UV_VERSION} \\\n    {_MACOS_HASH} \\\n    {_LINUX_HASH}\n"
+
+    assert _uv_requirement(swapped) == _PINNED_UV_REQUIREMENT
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        f"uv=={UV_VERSION} {_LINUX_HASH}",
+        f"uv=={UV_VERSION} {_LINUX_HASH} {_MACOS_HASH} --hash=sha256:{'0' * 64}",
+        f"uv=={UV_VERSION} {_LINUX_HASH} {_MACOS_HASH} {_MACOS_HASH}",
+        f"uv=={UV_VERSION} {_LINUX_HASH} --hash=sha256:{'0' * 64}",
+        f"uv==0.13.15 {_LINUX_HASH} {_MACOS_HASH}",
+        f"uv=={UV_VERSION} {_LINUX_HASH} {_MACOS_HASH}\n--extra-index-url https://example.invalid",
+    ],
+    ids=["missing", "extra", "repeated", "changed", "other-version", "second-line"],
+)
+def test_any_other_uv_requirement_is_told_apart(requirement: str) -> None:
+    """The one-line bug this catches: a comparison so loose that it takes one hash too few or too
+    many, another hash, another version, or a further line."""
+    assert _uv_requirement(requirement) != _PINNED_UV_REQUIREMENT
+
+
+_CHECKOUT_STEP = "      - uses: actions/checkout@v6\n"
+_GOOD_UV_STEP = f"      - name: Install uv\n        run: |\n          {_UV_INSTALL}\n"
+
+
+def _workflow_with_steps(tmp_path: Path, steps: str) -> Path:
+    workflow = tmp_path / "ci.yml"
+    workflow.write_text(f"jobs:\n  a:\n    steps:\n{steps}      - run: uv sync --frozen\n")
+    return workflow
+
+
+def test_uv_install_reading_passes_the_one_accepted_step(tmp_path: Path) -> None:
+    """The one-line bug this catches: a reading that flags the accepted step, or takes a step's
+    name, a comment, `uv pip install`, or a package whose name starts with uv for an install of
+    uv."""
+    others = (
+        "      - name: install uv plugins\n"
+        "        # not pip install uv\n"
+        '        run: uv pip install --no-deps "mflux==0.24.*" uvloop uv-build\n'
+        "      - run: pip install build && uv sync\n"
+    )
+    workflow = _workflow_with_steps(tmp_path, _CHECKOUT_STEP + _GOOD_UV_STEP + others)
+
+    assert _uv_install_faults(workflow) == []
+    assert _uv_installs(workflow.read_text()) == [_UV_INSTALL]
+
+
+_OTHER_UV_INSTALLS = [
+    "run: pip install uv==0.13.4",
+    "run: pip install uv==0.14.0",
+    "run: pip install uv",
+    "run: python -m pip install -q 'uv>=0.14'",
+    "run: pip install ./uv-0.14.0-py3-none-any.whl",
+    "run: pip install -r tools.txt",
+    "run: |\n          pip install \\\n            uv==0.14.0",
+    "run: pipx install uv==0.14.0",
+    "run: brew install uv",
+    "run: curl -LsSf https://astral.sh/uv/install.sh | sh",
+    "run: uv self update",
+    "uses: astral-sh/setup-uv@v7",
+]
+
+
+@pytest.mark.parametrize("other", _OTHER_UV_INSTALLS)
+@pytest.mark.parametrize("beside", [False, True], ids=["instead", "beside"])
+def test_uv_install_reading_flags_every_other_install(
+    tmp_path: Path, other: str, beside: bool
+) -> None:
+    """The one-line bug this catches: a reading that knows only `pip install uv==`, so a uv from
+    another source, or one that replaces the checked uv after its install, goes unseen."""
+    accepted = _GOOD_UV_STEP if beside else ""
+    workflow = _workflow_with_steps(tmp_path, f"{_CHECKOUT_STEP}{accepted}      - {other}\n")
+
+    assert len(_uv_install_faults(workflow)) == 1
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        _CHECKOUT_STEP,
+        _CHECKOUT_STEP + _GOOD_UV_STEP * 2,
+        _GOOD_UV_STEP + _CHECKOUT_STEP,
+        _CHECKOUT_STEP + _GOOD_UV_STEP.replace(" --require-hashes", ""),
+        _CHECKOUT_STEP + _GOOD_UV_STEP.replace(" --only-binary :all:", ""),
+        _CHECKOUT_STEP + _GOOD_UV_STEP.replace("uv.txt", "uv.txt || true"),
+        _CHECKOUT_STEP + _GOOD_UV_STEP + "        continue-on-error: true\n",
+        _CHECKOUT_STEP + _GOOD_UV_STEP.replace("run: |\n          ", "run: "),
+    ],
+    ids=[
+        "none",
+        "twice",
+        "before-the-checkout",
+        "no-require-hashes",
+        "source-build-allowed",
+        "failure-hidden",
+        "failure-allowed",
+        "plain-one-line-value",
+    ],
+)
+def test_uv_install_reading_flags_a_changed_step(tmp_path: Path, steps: str) -> None:
+    """The one-line bug this catches: a reading that looks for the requirements file alone and
+    not at the flags, the place of the step, its other keys, or how often it runs."""
+    assert len(_uv_install_faults(_workflow_with_steps(tmp_path, steps))) == 1
 
 
 def test_ci_workflow_token_is_read_only() -> None:
@@ -460,6 +637,63 @@ def test_ci_checkouts_do_not_persist_the_token() -> None:
             assert "with:" in step, (job, step)
             assert "persist-credentials: false" in step, (job, step)
     assert len(workflow_checkouts) == sum(len(steps) for steps in checkouts.values())
+
+
+def _suite_checkout_faults(job: str, workflow: Path) -> list[str]:
+    """What keeps the checkout of `job` from giving the guard on the committed fixtures the full
+    history of the commit under test."""
+    checkouts = [s for s in _job_steps(job, workflow) if "actions/checkout@" in s[0]]
+    if len(checkouts) != 1:
+        return [f"{job} has {len(checkouts)} checkout steps"]
+    faults = []
+    if "with:" not in checkouts[0] or "fetch-depth: 0" not in checkouts[0]:
+        faults.append(f"{job} does not check out the full history")
+    if any(line.startswith("ref:") for line in checkouts[0]):
+        faults.append(f"{job} checks out another ref than the one under test")
+    return faults
+
+
+def test_every_job_that_runs_the_suite_checks_out_the_full_history() -> None:
+    """The guard on the committed fixtures compares HEAD with `origin/main`; the default checkout
+    is one commit with no such ref. The one-line bug this catches: `fetch-depth: 0` dropped from
+    the checkout of any job that runs pytest, also in a job added later, or a `ref:` added to it."""
+    jobs = [
+        (workflow, job)
+        for workflow in sorted(_CI_WORKFLOW.parent.glob("*.y*ml"))
+        for job in _job_ids(workflow)
+        if _step_indices(_job_steps(job, workflow), "pytest")
+    ]
+
+    assert {job for _, job in jobs} >= {"test", _MFLUX_FLOOR_JOB, _MFLUX_LATEST_JOB}
+    assert [
+        fault for workflow, job in jobs for fault in _suite_checkout_faults(job, workflow)
+    ] == []
+
+
+_FULL_CHECKOUT_STEP = f"{_CHECKOUT_STEP}        with:\n          fetch-depth: 0\n"
+
+
+def test_suite_checkout_reading_passes_a_full_checkout(tmp_path: Path) -> None:
+    """The one-line bug this catches: a reading that flags every checkout."""
+    assert _suite_checkout_faults("a", _workflow_with_steps(tmp_path, _FULL_CHECKOUT_STEP)) == []
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        _FULL_CHECKOUT_STEP + "          ref: main\n",
+        _CHECKOUT_STEP,
+        _FULL_CHECKOUT_STEP.replace("fetch-depth: 0", "fetch-depth: 1"),
+        "",
+        _FULL_CHECKOUT_STEP * 2,
+    ],
+    ids=["other-ref", "default-depth", "one-commit", "none", "two"],
+)
+def test_suite_checkout_reading_flags_every_other_checkout(tmp_path: Path, steps: str) -> None:
+    """With `ref: main` the job tests main instead of the pull request, and the guard compares
+    main with itself. The one-line bug this catches: a reading that looks at the depth alone, or
+    not at how many checkouts there are."""
+    assert len(_suite_checkout_faults("a", _workflow_with_steps(tmp_path, steps))) == 1
 
 
 def test_release_workflow_token_is_read_only_outside_the_two_publishing_jobs() -> None:
@@ -832,20 +1066,15 @@ def test_uv_version_is_not_affected_by_the_certificate_advisory() -> None:
     )
 
 
-def test_every_workflow_installs_the_pinned_uv() -> None:
+def test_no_workflow_installs_another_uv() -> None:
     """Reads every file in `.github/workflows/`, so a workflow added later is checked too. The
-    one-line bug this catches: a `pip install` of uv in any workflow, quoted or after a flag,
-    that names another version or none."""
+    one-line bug this catches: an install of uv in any workflow that is not the hash-checked
+    one."""
     workflows = sorted(_CI_WORKFLOW.parent.glob("*.y*ml"))
-    installs = [
-        (workflow.name, argument)
-        for workflow in workflows
-        for argument in _pip_install_arguments(workflow.read_text())
-        if re.match(r"uv(?![\w.-])", argument)
-    ]
+    installs = {workflow.name: _uv_installs(workflow.read_text()) for workflow in workflows}
 
-    assert {"ci.yml", "mflux-latest.yml"} <= {name for name, _ in installs}, installs
-    assert [pin for pin in installs if pin[1] != f"uv=={UV_VERSION}"] == []
+    assert {name for name, found in installs.items() if found} >= {"ci.yml", "mflux-latest.yml"}
+    assert {line for found in installs.values() for line in found} == {_UV_INSTALL}, installs
 
 
 def test_ci_mflux_floor_job_runs_on_the_test_jobs_runner() -> None:
@@ -873,12 +1102,11 @@ def test_ci_mflux_floor_job_installs_once_and_runs_pytest_right_after_the_guard(
     step inserted between the guard and pytest."""
     job = _job_lines(_MFLUX_FLOOR_JOB)
     steps = _job_steps(_MFLUX_FLOOR_JOB)
-    guard = [i for i, step in enumerate(steps) if _GUARD_OPENING in step]
+    guard, _, _ = _floor_guard()
 
     assert len([line for line in job if "uv sync" in line]) == 1, job
     assert len([line for line in job if "uv pip install" in line]) == 1, job
-    assert len(guard) == 1, steps
-    after_guard = steps[guard[0] + 1 : guard[0] + 2]
+    after_guard = steps[guard + 1 : guard + 2]
     assert after_guard, "nothing runs after the guard"
     assert any("run: uv run --no-sync pytest" in line for line in after_guard[0]), after_guard
 
@@ -968,12 +1196,11 @@ def test_ci_mflux_floor_guard_is_the_whole_step_script() -> None:
     the guard command alone, ending on the quote that closes the program. The one-line bug
     this catches: `' || true` (or any other text) after the closing quote, or another
     command before or after the guard in the same step."""
-    _, closing = _floor_guard()
-    guard_steps = [step for step in _job_steps(_MFLUX_FLOOR_JOB) if _GUARD_OPENING in step]
+    index, _, closing = _floor_guard()
+    step = _job_steps(_MFLUX_FLOOR_JOB)[index]
 
     assert closing == "'"
-    assert len(guard_steps) == 1, guard_steps
-    step = guard_steps[0]
+    assert _GUARD_OPENING in step, step
     assert step[step.index(_GUARD_OPENING) - 1] == "run: |", step
     assert step[-1] == "'", step
 
@@ -1184,8 +1411,15 @@ def test_ci_typecheck_steps_read_the_matrix_values() -> None:
 
 
 _MATRIX_JOBS = ("test", "typecheck")
-_INTERPRETER_CHECK_OPENING = "uv run python -c '"
-_INTERPRETER_CHECK_ENV = "MATRIX_PYTHON: ${{ matrix.python }}"
+
+# How each job that checks its interpreter does it: the check's command line, and the `env:` line
+# that names the Python the job is meant to run on.
+_MATRIX_CHECK = ("uv run python -c '", "MATRIX_PYTHON: ${{ matrix.python }}")
+_INTERPRETER_CHECKS = {
+    "test": _MATRIX_CHECK,
+    "typecheck": _MATRIX_CHECK,
+    _MFLUX_FLOOR_JOB: ("uv run --no-sync python -c '", 'FLOOR_PYTHON: "3.11"'),
+}
 
 # A key that can skip a step or hide its exit status, also as the step's first key (`- if:`).
 _STEP_SWITCH = re.compile(r"""(?:-\s+)?['"]?(?:if|continue-on-error|shell)['"]?\s*:""")
@@ -1205,8 +1439,8 @@ class _VersionInfo(NamedTuple):
 
 
 def _interpreter_check(job_id: str) -> tuple[int, str, str]:
-    """(step index, program, closing line) of the one program in a matrix job that reads the
-    running interpreter's version."""
+    """(step index, program, closing line) of the one program in a job that reads the running
+    interpreter's version."""
     programs = _inline_programs(job_id, _CI_WORKFLOW)
     checks = [found for found in programs if "version_info" in found[1]]
     assert len(checks) == 1, f"the {job_id} job does not check its interpreter once: {programs}"
@@ -1214,12 +1448,14 @@ def _interpreter_check(job_id: str) -> tuple[int, str, str]:
 
 
 def _run_interpreter_check(
-    monkeypatch: pytest.MonkeyPatch, job_id: str, matrix: str, running: tuple[int, int]
+    monkeypatch: pytest.MonkeyPatch, job_id: str, wanted: str, running: tuple[int, int]
 ) -> None:
-    """Execute the job's interpreter check on the `matrix` leg as Python `running` would."""
+    """Execute the job's interpreter check as Python `running` would, with `wanted` as the
+    version the step's `env:` names."""
     _, program, _ = _interpreter_check(job_id)
+    variable = _INTERPRETER_CHECKS[job_id][1].split(":", 1)[0]
     with monkeypatch.context() as patched:
-        patched.setenv("MATRIX_PYTHON", matrix)
+        patched.setenv(variable, wanted)
         patched.setattr(sys, "version_info", _VersionInfo(*running))
         _exec_program(patched, program, "0.24.0", "13.0.0", f"<ci.yml {job_id} interpreter check>")
 
@@ -1256,20 +1492,52 @@ def test_ci_interpreter_check_fails_the_job_on_another_python(
     assert isinstance(code, str) or (isinstance(code, int) and code != 0), code
 
 
+def test_ci_mflux_floor_interpreter_check_passes_on_python_3_11(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one-line bug this catches: a check that compares the patch release too, or always
+    fails."""
+    try:
+        _run_interpreter_check(monkeypatch, _MFLUX_FLOOR_JOB, "3.11", (3, 11))
+    except SystemExit as exit_:
+        pytest.fail(f"the check exited with code {exit_.code!r} on Python 3.11")
+
+
+@pytest.mark.parametrize("running", [(3, 10), (3, 12), (3, 1), (4, 11)])
+def test_ci_mflux_floor_interpreter_check_fails_the_job_on_another_python(
+    monkeypatch: pytest.MonkeyPatch, running: tuple[int, int]
+) -> None:
+    """The floor job names the oldest Python and uv picks its own. The one-line bug this
+    catches: a check that only prints, exits 0, accepts a newer Python, compares prefixes, or
+    looks at the minor alone."""
+    with pytest.raises(SystemExit) as exit_:
+        _run_interpreter_check(monkeypatch, _MFLUX_FLOOR_JOB, "3.11", running)
+
+    code = exit_.value.code
+    assert isinstance(code, str) or (isinstance(code, int) and code != 0), code
+
+
 @pytest.mark.parametrize(
-    ("job_id", "work"), [("test", "uv run pytest"), ("typecheck", "uv run mypy")]
+    ("job_id", "work"),
+    [
+        ("test", "uv run pytest"),
+        ("typecheck", "uv run mypy"),
+        (_MFLUX_FLOOR_JOB, "uv run --no-sync pytest"),
+    ],
 )
 def test_ci_interpreter_check_runs_what_the_job_runs_and_can_fail_it(
     job_id: str, work: str
 ) -> None:
     """The check fails the job only through its step's exit status, and only speaks for the
-    interpreter a plain `uv run` picks. The one-line bug this catches: the step placed after the
+    interpreter `uv run` picks. The one-line bug this catches: the step placed after the
     work or before the sync that builds the environment, `setup-python`'s own `python` checked
     instead of uv's, `' || true`, `continue-on-error`, an `if:`, a `shell:` that swallows the
-    exit status, or a version written by hand instead of the leg's."""
+    exit status, a matrix version written by hand instead of the leg's, or a floor other than
+    3.11 (unquoted, YAML would read a later 3.20 as 3.2)."""
     steps = _job_steps(job_id)
     index, _, closing = _interpreter_check(job_id)
     step = steps[index]
+    command, named_python = _INTERPRETER_CHECKS[job_id]
 
     (sync,) = _step_indices(steps, "uv sync")
     (work_step,) = _step_indices(steps, work)
@@ -1277,18 +1545,23 @@ def test_ci_interpreter_check_runs_what_the_job_runs_and_can_fail_it(
     assert closing == "'"
     assert step[-1] == "'", step
     assert "env:" in step, step
-    assert _INTERPRETER_CHECK_ENV in step, step
+    assert named_python in step, step
     opening = [line for line in step if "python -c '" in line]
-    assert opening == [_INTERPRETER_CHECK_OPENING], step
-    assert step[step.index(_INTERPRETER_CHECK_OPENING) - 1] == "run: |", step
+    assert opening == [command], step
+    assert step[step.index(command) - 1] == "run: |", step
     assert [line for line in _job_lines(job_id) if _STEP_SWITCH.match(line)] == []
     assert _top_level_block("defaults") == []  # a workflow-wide `shell:` would do the same
 
 
 @pytest.mark.parametrize(
-    ("job_id", "work"), [("test", "uv run pytest "), ("typecheck", "uv run mypy ")]
+    ("job_id", "work"),
+    [
+        ("test", "uv run pytest "),
+        ("typecheck", "uv run mypy "),
+        (_MFLUX_FLOOR_JOB, "uv run --no-sync pytest "),
+    ],
 )
-def test_ci_matrix_jobs_check_and_work_on_the_same_interpreter(job_id: str, work: str) -> None:
+def test_ci_jobs_check_and_work_on_the_same_interpreter(job_id: str, work: str) -> None:
     """The check speaks for the work only when both leave the choice to uv. The one-line bug
     this catches: `UV_PYTHON` set on one step, `--python` on the work or on the sync, or the
     work started by `python -m`, which is setup-python's interpreter and not uv's."""
@@ -1407,19 +1680,13 @@ def test_mflux_latest_workflow_token_is_read_only() -> None:
     assert _job_permissions(_MFLUX_LATEST_JOB, _MFLUX_LATEST_WORKFLOW) == []
 
 
-def test_mflux_latest_checkout_does_not_persist_the_token_and_uv_is_pinned() -> None:
+def test_mflux_latest_checkout_does_not_persist_the_token() -> None:
     """Code from the newest mflux runs in this job; the token must not sit in `.git/config`
-    for it, and uv must be the pinned `UV_VERSION`. The one-line bug this
-    catches: dropping `persist-credentials: false` from the checkout, or unpinning uv."""
+    for it. The one-line bug this catches: dropping `persist-credentials: false` from the
+    checkout."""
     checkout = _latest_step("actions/checkout@")
-    installs = [
-        line
-        for line in _job_lines(_MFLUX_LATEST_JOB, _MFLUX_LATEST_WORKFLOW)
-        if "pip install uv" in line
-    ]
 
     assert "persist-credentials: false" in checkout, checkout
-    assert installs == [f"run: pip install uv=={UV_VERSION}"], installs
 
 
 def test_mflux_latest_job_upgrades_only_mflux_after_the_frozen_sync() -> None:
