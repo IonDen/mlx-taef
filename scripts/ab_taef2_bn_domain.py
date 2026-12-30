@@ -472,9 +472,14 @@ def _worker_main(args: argparse.Namespace) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     abort_path.unlink(missing_ok=True)
     # Read before the decode: a file edited while this unit runs is not what it measured. The
-    # module with the unpack and batch-norm step is loaded first, so that an edit to it after
-    # this reading does not reach the decode. Loading it allocates no MLX memory.
+    # module with the unpack and batch-norm step, the one that finds the weights, the one that
+    # converts them and the one that sets the limits and builds the full-VAE reference are loaded
+    # first, so that an edit to them after this reading does not reach the decode. Loading them
+    # allocates no MLX memory.
+    import mlx_taef.convert
+    import mlx_taef.download
     import mlx_taef.integrations.mflux  # noqa: F401
+    import scripts.bench_decode  # noqa: F401
 
     environment = _environment()
 

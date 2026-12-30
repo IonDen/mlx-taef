@@ -601,13 +601,18 @@ def _detect_source_version() -> str:
     """Return a git-derived version tied to the source being benchmarked.
 
     `-dirty` is appended when source files have uncommitted changes, so a report never claims a
-    clean commit for code that was not the code that ran.
+    clean commit for code that was not the code that ran. `-unknown` is appended when `git status`
+    fails or times out: the commit is known, but not whether the source still matches it.
     """
     described = (_git_stdout("describe", "--tags", "--long", "--always") or "").strip()
     if not described:
         return "unknown"
-    dirty = (_git_stdout("status", "--porcelain", "--", *_SOURCE_PATHS) or "").strip()
-    return f"{described}-dirty" if dirty else described
+    # Untracked files are asked for by name: `status.showUntrackedFiles=no` in the user's git config
+    # would hide a new source file.
+    status = _git_stdout("status", "--porcelain", "--untracked-files=normal", "--", *_SOURCE_PATHS)
+    if status is None:
+        return f"{described}-unknown"
+    return f"{described}-dirty" if status.strip() else described
 
 
 def _migrate_report_v1_to_v2(data: dict[str, Any]) -> dict[str, Any]:
