@@ -8,18 +8,27 @@ The `*_CONFIG` constants, `ALL_VARIANTS` and `VARIANTS` are deprecated: reading 
 taesdxl, taef1 and taef2 entries of `mlx_taef.kernels.KERNELS`. Use `KERNELS` instead; it also
 holds other models, and its entries are `ModelKernel` records.
 
-`make_decoder`, `make_encoder`, `convert_hf_decoder_to_mlx` and `convert_hf_encoder_to_mlx` still
-take a `TaesdVariantConfig` and do not accept a `KERNELS` entry. The config fields for a kernel `k`:
+To load a model from a `KERNELS` entry, get its converted weights and pass them to
+`Taef.from_kernel`::
 
-    name, memory_cap_hint_gb       the fields of the same name
-    latent_channels                k.latent.channels
-    latent_magnitude               k.latent.magnitude
-    latent_shift                   k.latent.shift
-    arch_variant                   "flux_2" if k.midblock_gn else None
-    key_format                     "upstream" if k.source.filename is None else "diffusers"
-    hf_repo, hf_filename           k.source.repo, k.source.filename
-    hf_decoder_filename            k.source.decoder_filename
-    hf_encoder_filename            k.source.encoder_filename
+    from mlx_taef import Taef
+    from mlx_taef.download import get_or_convert
+    from mlx_taef.kernels import KERNELS
+
+    kernel = KERNELS["taef2"]
+    model = Taef.from_kernel(
+        kernel,
+        decoder_path=get_or_convert(kernel, role="decoder"),
+        encoder_path=get_or_convert(kernel, role="encoder"),
+    )
+
+`get_or_convert` downloads and converts the weights on the first call and caches the result. Leave
+out `encoder_path` if you only decode.
+
+`make_decoder` and `make_encoder` in `mlx_taef.model`, and `convert_hf_decoder_to_mlx` and
+`convert_hf_encoder_to_mlx` in `mlx_taef.convert`, take a `TaesdVariantConfig`, not a `KERNELS`
+entry. They still work and are meant for custom checkpoints. They cannot build the `qwen-image` and
+`krea2` networks.
 """
 
 import warnings
@@ -73,13 +82,14 @@ else:
         value = _DEPRECATED[name]
         if isinstance(value, TaesdVariantConfig):
             entry = f'KERNELS["{value.name}"]'
-            note = "a ModelKernel, not a TaesdVariantConfig"
+            note = "It is a ModelKernel. To load it"
         else:
             entry = "KERNELS"
-            note = "ModelKernel entries, more models"
+            note = "It holds more models, each a ModelKernel. To load one"
         warnings.warn(
             f"{__name__}.{name} is deprecated and will be removed in 1.0; "
-            f"use mlx_taef.kernels.{entry} instead ({note})",
+            f"use mlx_taef.kernels.{entry} instead. {note}, "
+            "call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.",
             DeprecationWarning,
             stacklevel=2,
         )

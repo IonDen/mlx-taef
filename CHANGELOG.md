@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The same script records each image's sha256 in its unit result and reuses or resumes the unit only
   with that image. An interrupted publish no longer leaves the old report beside new results.
   Results published before this change have no sha256 and are measured again.
-- CI installs uv 0.14.0 instead of 0.13.15, the version that now writes `uv.lock`.
+- CI installs uv 0.14.0, the version that now writes `uv.lock`, instead of 0.13.15, and checks the
+  hash of the uv it installs.
+- The guard on the committed reference files now runs on CI for pull requests.
 
 ### Deprecated
 - Reading `TAESD_CONFIG`, `TAESDXL_CONFIG`, `TAEF1_CONFIG`, `TAEF2_CONFIG`, `ALL_VARIANTS` or
@@ -37,32 +39,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KERNELS` also holds `zimage`, `qwen-image` and `krea2`. If you loop over `ALL_VARIANTS` or
   `VARIANTS`, filter `KERNELS` by name when you move the loop.
 - `make_decoder` and `make_encoder` in `mlx_taef.model`, and `convert_hf_decoder_to_mlx` and
-  `convert_hf_encoder_to_mlx` in `mlx_taef.convert`, still take a `TaesdVariantConfig`. They do not
-  accept a `KERNELS` entry. `TaesdVariantConfig` and `get_memory_cap_hint` are not deprecated and
-  still import from `mlx_taef.variants`. To build a config from one of the four entries above:
+  `convert_hf_encoder_to_mlx` in `mlx_taef.convert`, still take a `TaesdVariantConfig`, not a
+  `KERNELS` entry. They keep working and are meant for custom checkpoints. `TaesdVariantConfig` and
+  `get_memory_cap_hint` are not deprecated and still import from `mlx_taef.variants`. To load a
+  model from a `KERNELS` entry:
 
   ```python
+  from mlx_taef import Taef
+  from mlx_taef.download import get_or_convert
   from mlx_taef.kernels import KERNELS
-  from mlx_taef.variants import TaesdVariantConfig
 
   kernel = KERNELS["taef2"]
-  config = TaesdVariantConfig(
-      name=kernel.name,
-      latent_channels=kernel.latent.channels,
-      arch_variant="flux_2" if kernel.midblock_gn else None,
-      key_format="diffusers" if kernel.source.filename is not None else "upstream",
-      hf_repo=kernel.source.repo,
-      hf_filename=kernel.source.filename,
-      hf_decoder_filename=kernel.source.decoder_filename,
-      hf_encoder_filename=kernel.source.encoder_filename,
-      latent_magnitude=kernel.latent.magnitude,
-      latent_shift=kernel.latent.shift,
-      memory_cap_hint_gb=kernel.memory_cap_hint_gb,
+  model = Taef.from_kernel(
+      kernel,
+      decoder_path=get_or_convert(kernel, role="decoder"),
+      encoder_path=get_or_convert(kernel, role="encoder"),
   )
   ```
 
-  Copy the `arch_variant` line as written. A wrong value for TAEF2 leaves out part of the decoder
-  without an error.
+  The encoder is optional: leave out `encoder_path` if you only decode.
 - Python hides this warning when the line that reads the name is in an imported module. To see it,
   run `python -W default::DeprecationWarning your_script.py`. pytest shows it too.
 
