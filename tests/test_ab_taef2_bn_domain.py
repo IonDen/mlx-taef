@@ -2410,7 +2410,13 @@ import mlx.core as mx
 import scripts.ab_taef2_bn_domain as ab
 
 def environment():
-    print("mlx_taef.integrations.mflux" in sys.modules)
+    for module in (
+        "mlx_taef.integrations.mflux",
+        "mlx_taef.download",
+        "mlx_taef.convert",
+        "scripts.bench_decode",
+    ):
+        print(module in sys.modules)
     return {}
 
 def limits(condition):
@@ -2423,11 +2429,12 @@ ab.main(sys.argv[1:])
 """
 
 
-def test_a_worker_loads_the_unpack_step_before_it_records_the_source(tmp_path: Path) -> None:
-    """Catches: the module with the unpack and batch-norm step imported after the source state is
-    read, so an edit in between runs under the record of the old code; and an import that
-    allocates MLX memory before the limits are installed. Needs a new interpreter: this one has
-    the module loaded already."""
+def test_a_worker_loads_the_code_it_runs_before_it_records_the_source(tmp_path: Path) -> None:
+    """Catches: the module with the unpack and batch-norm step, the one that finds the weights,
+    the one that converts them, or `scripts.bench_decode`, which sets the memory limits and builds
+    the full-VAE reference, imported after the source state is read, so an edit in between runs
+    under the record of the old code; and an import that allocates MLX memory before the limits
+    are installed. Needs a new interpreter: this one has the modules loaded already."""
     import subprocess
     import sys
 
@@ -2442,8 +2449,13 @@ def test_a_worker_loads_the_unpack_step_before_it_records_the_source(tmp_path: P
     )
 
     assert done.returncode == 0, done.stderr
-    loaded_at_the_record, allocated_before_the_limits = done.stdout.split()
-    assert loaded_at_the_record == "True"
+    unpack_loaded, download_loaded, convert_loaded, bench_loaded, allocated_before_the_limits = (
+        done.stdout.split()
+    )
+    assert unpack_loaded == "True"
+    assert download_loaded == "True"
+    assert convert_loaded == "True"
+    assert bench_loaded == "True"
     assert allocated_before_the_limits == "0"
 
 

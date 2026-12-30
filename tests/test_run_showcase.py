@@ -1207,6 +1207,29 @@ def test_source_version_marks_uncommitted_source_changes_only(
     assert rs._detect_source_version() == "v0.8.1-5-g5d97cd5-dirty"
 
 
+@pytest.mark.parametrize("failure", ["exit code", "timeout"])
+def test_source_version_is_not_clean_when_git_status_gives_no_answer(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Catches: a failed `git status` read like one that lists no changes, so a report claims a
+    clean commit nobody checked, or loses the commit that `git describe` did give."""
+    import subprocess
+
+    import scripts.run_showcase as rs
+
+    def _status_fails(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "describe" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="v0.8.1-5-g5d97cd5\n", stderr="")
+        assert "status" in cmd
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: index file corrupt")
+
+    monkeypatch.setattr(rs.subprocess, "run", _status_fails)
+
+    assert rs._detect_source_version() == "v0.8.1-5-g5d97cd5-unknown"
+
+
 def test_update_report_restores_artifacts_when_the_run_is_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1252,6 +1275,23 @@ def test_update_report_refuses_to_run_without_the_trash_safety_net(
     assert excinfo.value.code == 2
 
 
+@pytest.fixture
+def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real git without the user's git setup: no global or system config, no global ignore file,
+    and no `GIT_*` variable such as a `GIT_DIR` set by a hook."""
+    import os
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip("git not available")
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-config"))
+
+
+@pytest.mark.usefixtures("isolated_git")
 def test_source_version_dirtiness_follows_real_git_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1260,24 +1300,19 @@ def test_source_version_dirtiness_follows_real_git_state(
     Catches: a repo-wide dirty check (every harness run rewrites tracked files under
     `_artifacts/`, so it would stamp `-dirty` on every report) or a check that misses `src`.
     """
-    import shutil
     import subprocess
 
     import scripts.run_showcase as rs
 
-    if shutil.which("git") is None:
-        pytest.skip("git not available")
-
     def _git(*argv: str) -> None:
         identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        identity += ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
         subprocess.run(["git", *identity, *argv], cwd=tmp_path, check=True, capture_output=True)
 
     (tmp_path / "src").mkdir()
     (tmp_path / "_artifacts").mkdir()
     (tmp_path / "src" / "a.py").write_text("x = 1\n")
     (tmp_path / "_artifacts" / "report.json").write_text("{}\n")
-    _git("init", "-q")
+    _git("init", "-q", "--template=")
     _git("add", ".")
     _git("commit", "-q", "-m", "init")
     _git("tag", "v9.9.9")
@@ -1291,6 +1326,40 @@ def test_source_version_dirtiness_follows_real_git_state(
 
     (tmp_path / "src" / "a.py").write_text("x = 2\n")
     assert rs._detect_source_version().endswith("-dirty")
+
+
+@pytest.mark.usefixtures("isolated_git")
+def test_a_new_source_file_reads_dirty_when_git_is_set_to_hide_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs real git with `status.showUntrackedFiles=no`, which a user may have set globally.
+
+    Catches: `--untracked-files=normal` dropped from the status call, so a report claims a clean
+    commit for a run that had a new source file.
+    """
+    import subprocess
+
+    import scripts.run_showcase as rs
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("x = 1\n")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for argv in (
+        ["init", "-q", "--template="],
+        ["config", "status.showUntrackedFiles", "no"],
+        ["add", "."],
+        ["commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(["git", *identity, *argv], cwd=repo, check=True, capture_output=True)
+    monkeypatch.setattr(rs, "_REPO_ROOT", repo)
+    clean = rs._detect_source_version()
+    assert clean != "unknown"
+    assert not clean.endswith("-dirty")
+
+    (repo / "src" / "new.py").write_text("y = 1\n")
+
+    assert rs._detect_source_version() == f"{clean}-dirty"
 
 
 def test_live_scenario_abort_message_names_cache_total_and_error(
