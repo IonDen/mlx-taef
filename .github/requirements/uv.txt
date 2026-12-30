@@ -1,0 +1,6 @@
+# The uv every CI job installs, checked by hash. The hashes are the sha256 PyPI publishes for the
+# wheels the runners take: Linux x86_64 (manylinux2014) first, macOS arm64 second.
+# A new version needs both hashes replaced, here and in tests/test_ci_config.py.
+uv==0.14.0 \
+    --hash=sha256:db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66 \
+    --hash=sha256:facb765f1064d5831935155ff350e181a691aeb57671edac3df03e4fc19c43ee

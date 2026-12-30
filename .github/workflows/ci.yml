@@ -20,7 +20,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install uv
-        run: pip install uv==0.14.0
+        run: |
+          pip install --require-hashes --only-binary :all: -r .github/requirements/uv.txt
       - name: Check uv.lock matches pyproject.toml
         # Every sync below is --frozen, which installs the lockfile as written; this fails
         # the run when pyproject.toml changed without a lock refresh.
@@ -63,7 +64,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install uv
-        run: pip install uv==0.14.0
+        run: |
+          pip install --require-hashes --only-binary :all: -r .github/requirements/uv.txt
       - name: Sync
         run: uv sync --frozen --group typecheck
       - name: Check uv runs the matrix Python
@@ -93,12 +95,16 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          # The guard on the committed fixtures compares the branch with origin/main, which a
+          # shallow checkout does not have.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python }}
       - name: Install uv
-        run: pip install uv==0.14.0
+        run: |
+          pip install --require-hashes --only-binary :all: -r .github/requirements/uv.txt
       - name: Sync (test group only — keep CI light)
         run: uv sync --frozen --group test
       - name: Check uv runs the matrix Python
@@ -137,14 +143,33 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          # The guard on the committed fixtures compares the branch with origin/main, which a
+          # shallow checkout does not have.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.11"
       - name: Install uv
-        run: pip install uv==0.14.0
+        run: |
+          pip install --require-hashes --only-binary :all: -r .github/requirements/uv.txt
       - name: Sync (test group only)
         run: uv sync --frozen --group test
+      - name: Check the interpreter is Python 3.11
+        # uv picks its own interpreter; on another Python this leg would say nothing about the
+        # oldest supported one.
+        env:
+          FLOOR_PYTHON: "3.11"
+        run: |
+          uv run --no-sync python -c '
+          import os
+          import sys
+          wanted = os.environ["FLOOR_PYTHON"]
+          found = f"{sys.version_info.major}.{sys.version_info.minor}"
+          print(f"running Python {found}; the floor is {wanted}")
+          if found != wanted:
+              raise SystemExit(f"expected Python {wanted}, got {found}")
+          '
       - name: Install mflux 0.24 (no other dependency changes)
         run: uv pip install --no-deps "mflux==0.24.*"
       - name: Check mflux 0.24 and Pillow 13 or newer are installed and mflux imports
