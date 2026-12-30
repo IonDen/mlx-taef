@@ -17,12 +17,12 @@ from mlx_taef.kernels import _types, get_kernel
 
 # What each warning tells the caller to use, after "use ".
 REPLACEMENTS = {
-    "TAESD_CONFIG": 'mlx_taef.kernels.KERNELS["taesd"] instead (a ModelKernel, not a TaesdVariantConfig)',
-    "TAESDXL_CONFIG": 'mlx_taef.kernels.KERNELS["taesdxl"] instead (a ModelKernel, not a TaesdVariantConfig)',
-    "TAEF1_CONFIG": 'mlx_taef.kernels.KERNELS["taef1"] instead (a ModelKernel, not a TaesdVariantConfig)',
-    "TAEF2_CONFIG": 'mlx_taef.kernels.KERNELS["taef2"] instead (a ModelKernel, not a TaesdVariantConfig)',
-    "ALL_VARIANTS": "mlx_taef.kernels.KERNELS instead (ModelKernel entries, more models)",
-    "VARIANTS": "mlx_taef.kernels.KERNELS instead (ModelKernel entries, more models)",
+    "TAESD_CONFIG": 'mlx_taef.kernels.KERNELS["taesd"] instead. It is a ModelKernel. To load it, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.',
+    "TAESDXL_CONFIG": 'mlx_taef.kernels.KERNELS["taesdxl"] instead. It is a ModelKernel. To load it, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.',
+    "TAEF1_CONFIG": 'mlx_taef.kernels.KERNELS["taef1"] instead. It is a ModelKernel. To load it, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.',
+    "TAEF2_CONFIG": 'mlx_taef.kernels.KERNELS["taef2"] instead. It is a ModelKernel. To load it, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.',
+    "ALL_VARIANTS": "mlx_taef.kernels.KERNELS instead. It holds more models, each a ModelKernel. To load one, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.",
+    "VARIANTS": "mlx_taef.kernels.KERNELS instead. It holds more models, each a ModelKernel. To load one, call mlx_taef.download.get_or_convert, then mlx_taef.Taef.from_kernel.",
 }
 LEGACY_NAMES = tuple(REPLACEMENTS)
 

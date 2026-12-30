@@ -123,6 +123,21 @@ mlx-taef ports madebyollin's TAESD family of tiny autoencoders to MLX, plus a po
 | `QwenImage` | 16 | Qwen-Image / Qwen-Image-Edit (Wan 2.1 VAE 16-ch latent) | [ionden/taew2.1](https://huggingface.co/ionden/taew2.1) |
 | `Krea2` | 16 | Krea 2 Turbo (generates on the Qwen-Image stack, shares its Wan 2.1 VAE) | reuses [ionden/taew2.1](https://huggingface.co/ionden/taew2.1) |
 
+The usual way to load a model is its class, as in `TAEF2.from_pretrained()`. You can also pick one by name from `mlx_taef.kernels.KERNELS`: replace `"taef2"` below with any other key. The first run downloads the weights and keeps the converted copy. Leave out `encoder_path` if you only decode.
+
+```python
+from mlx_taef import Taef
+from mlx_taef.download import get_or_convert
+from mlx_taef.kernels import KERNELS
+
+kernel = KERNELS["taef2"]
+model = Taef.from_kernel(
+    kernel,
+    decoder_path=get_or_convert(kernel, role="decoder"),
+    encoder_path=get_or_convert(kernel, role="encoder"),
+)
+```
+
 ## Status
 
 **v0.10.0 — released on PyPI** (2026-12-11). mflux's FLUX 3 Image Klein models now get live previews, decoded by TAEF2. Older releases are in the [release history](https://github.com/IonDen/mlx-taef/blob/main/docs/release-history.md).
